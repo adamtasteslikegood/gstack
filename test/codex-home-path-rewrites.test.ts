@@ -73,7 +73,7 @@ describe('#5260: Codex and external host $HOME/${HOME} path rewrites', () => {
 
   test('hosts whose localSkillRoot differs from globalRoot never emit $HOME/${HOME}/~/<localSkillRoot>', () => {
     const splitHosts = ALL_HOST_CONFIGS.filter(h => h.name !== 'claude' && h.localSkillRoot !== h.globalRoot);
-    expect(splitHosts.map(h => h.name).sort()).toEqual(['agy', 'codex', 'copilot', 'opencode']);
+    expect(splitHosts.map(h => h.name).sort()).toEqual(['agy', 'codex', 'copilot', 'opencode', 'pi']);
 
     const bad: string[] = [];
     for (const host of splitHosts) {
@@ -120,6 +120,7 @@ describe('#5260: Codex and external host $HOME/${HOME} path rewrites', () => {
       ['.factory', '$GSTACK_ROOT/.source-path'],
       ['.opencode', '$HOME/.config/opencode/skills/gstack/.source-path'],
       ['.gemini-cli', '$HOME/.gemini/skills/gstack/.source-path'],
+      ['.pi-cli', '$HOME/.pi/agent/skills/gstack/.source-path'],
       ['.agy', '$HOME/.gemini/antigravity-cli/skills/gstack/.source-path'],
       ['.copilot', '$HOME/.copilot/skills/gstack/.source-path'],
     ] as const) {

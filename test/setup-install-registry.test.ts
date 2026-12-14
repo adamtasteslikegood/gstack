@@ -391,6 +391,44 @@ describe.skipIf(process.platform === 'win32')('disabled_skills (#1206)', () => {
   }, 120_000);
 });
 
+describe.skipIf(process.platform === 'win32')('Pi personal skills', () => {
+  test('Pi rejects a custom agent directory rather than installing into the wrong profile', () => {
+    const f = makeFixture();
+    const src = makeSource(f, join(f.home, 'gstack'));
+    const r = runSetup(f, join(src, 'setup'), ['--host', 'pi'], { env: { PI_CODING_AGENT_DIR: join(f.home, 'custom') } });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('PI_CODING_AGENT_DIR');
+    expect(existsSync(join(f.home, '.pi'))).toBe(false);
+  });
+
+  test('Pi refresh and uninstall preserve personal skills, links and settings', () => {
+    const f = makeFixture();
+    const src = makeSource(f, join(f.home, 'gstack'));
+    const agent = join(f.home, '.pi/agent');
+    const skills = join(agent, 'skills');
+    put(join(agent, 'settings.json'), '{}\n');
+    put(join(skills, 'gstack-notes/SKILL.md'), '---\nname: gstack-notes\ndescription: my notes\n---\n');
+    put(join(f.home, 'mine/SKILL.md'), '---\nname: gstack-qa\ndescription: mine\n---\n');
+    symlinkSync(join(f.home, 'mine'), join(skills, 'gstack-qa'));
+    const before = tree(agent);
+    for (const args of [['--host', 'pi'], ['--refresh-registered']]) {
+      const r = runSetup(f, join(src, 'setup'), args);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(registryRows(f).map(row => [row[0], row[3]])).toEqual([['pi', skills]]);
+      expect(realpathSync(join(skills, 'gstack-qa'))).toBe(realpathSync(join(f.home, 'mine')));
+      const review = readFileSync(join(skills, 'gstack-review/SKILL.md'), 'utf8');
+      expect(review).toContain('name: gstack-review\n');
+      expect(review).toContain('GSTACK_ROOT=~/.pi/agent/skills/gstack');
+      expect(review).toContain('/skill:gstack-review');
+      expect(readFileSync(join(skills, 'gstack/.source-path'), 'utf8').trim()).toBe(src);
+    }
+    const un = spawnSync('bash', [join(src, 'bin/gstack-uninstall'), '--force', '--keep-state'], { cwd: f.home, env: f.env, encoding: 'utf8', timeout: 30_000 });
+    expect(un.status, un.stderr).toBe(0);
+    expect(tree(agent)).toEqual(before);
+    expect(registryRows(f)).toEqual([]);
+  }, 120_000);
+});
+
 describe.skipIf(process.platform === 'win32')('Antigravity CLI shares ~/.gemini with Gemini CLI', () => {
   const geminiCliFiles = (home: string) => ({
     settings: readFileSync(join(home, '.gemini/settings.json'), 'utf8'),

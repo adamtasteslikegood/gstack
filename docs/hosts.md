@@ -41,6 +41,7 @@ installs and passes the conformance tests but has no certification run yet;
 | GitHub Copilot CLI | experimental | `--host copilot` → `~/.copilot/skills/gstack-*/` | `/gstack-office-hours` | advisory, not blocked | Codex CLI, signed in | `./setup --host copilot` |
 | Antigravity CLI | experimental | `--host agy` (or `--host antigravity`) → `~/.gemini/antigravity-cli/skills/gstack-*/` | `/gstack-office-hours` | advisory, not blocked | Codex CLI, signed in | `./setup --host agy` |
 | Gemini CLI | experimental | `--host gemini` (or `--host gemini-cli`) → `~/.gemini/skills/gstack-*/` | ask for `gstack-office-hours` | advisory, not blocked | Codex CLI, signed in | `./setup --host gemini` |
+| Pi | experimental | `--host pi` → `~/.pi/agent/skills/gstack-*/` | `/skill:gstack-office-hours` | advisory, not blocked | Codex CLI, signed in | `./setup --host pi` |
 | Slate | instruction-only | `--host slate` (points at the Claude install; Slate reads `.claude/skills`) | `/office-hours` via the Claude install | advisory, not blocked | — | `./setup --host claude` |
 | OpenClaw | experimental | `--host openclaw` (four task skills and one `gstack` router skill covering your enabled packs in OpenClaw's skills folder — Core-10 plus `/gstack-upgrade` by default, more with `--pack` / `--add-include`; automatic when setup runs inside OpenClaw; ACP route in [docs/OPENCLAW.md](OPENCLAW.md)) | ask for the task; the agent opens the matching task skill or the `gstack` router | advisory, not blocked | — | `./setup --host openclaw` |
 | Hermes | experimental | `--host hermes` (every enabled skill in `$HERMES_HOME/skills/gstack` — Core-10 plus `/gstack-upgrade` by default, more with `--pack` / `--add-include`; automatic when setup runs inside Hermes) | ask for the task, or `/gstack-review` | advisory, not blocked | — | `./setup --host hermes` |
@@ -203,6 +204,12 @@ tells the agent to read remaining ranges on longer skills), and all active
 skills share a 20,000-token customization budget with subagents, workflows, and
 MCP tools (evicting the largest descriptions first when exceeded), so prefer the
 default Core-10 install plus targeted `--pack` additions over `--pack full`.
+
+Pi reads `~/.pi/agent/skills`. Run `./setup --host pi`, then `/reload` in
+an open session. Type `/skill:gstack` for the router or `/skill:gstack-review`
+for a review. Setup uses the default Pi profile only, not a custom
+`PI_CODING_AGENT_DIR` or the shared `~/.agents/skills` directory. Pi asks
+questions in chat and has no built-in subagents or enforcement hooks.
 
 Gemini CLI loads gstack skills itself when a task matches (`activate_skill`,
 after you approve); ask for `gstack-office-hours`, or list them with

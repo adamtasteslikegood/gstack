@@ -39,6 +39,7 @@ const ROOT_BUILDERS: Record<string, string> = {
   copilot: 'create_copilot_runtime_root',
   agy: 'create_agy_runtime_root',
   gemini: 'create_gemini_runtime_root',
+  pi: 'create_pi_runtime_root',
 };
 
 // Deferred, with the reason recorded in TODOS.md: /ship's measure loop runs
@@ -108,7 +109,7 @@ function buildRoot(host: string, windows = false): { root: string; stderr: strin
   const root = path.join(tmp, windows ? 'home-windows' : 'home', host, 'skills', 'gstack');
   fs.mkdirSync(path.dirname(root), { recursive: true });
   const functions = ['_link_or_copy', '_link_runtime_dists', '_copy_runtime_skill_refs', '_link_codex_skill_refs', '_copy_skill_md',
-    '_sidecar_root_user_owned', '_gstack_generated_header', ROOT_BUILDERS[host]!]
+    '_sidecar_root_user_owned', '_gstack_generated_header', '_create_prefixed_runtime_root', ROOT_BUILDERS[host]!]
     .filter(name => SETUP_SRC.includes(`\n${name}() {`)).map(extractFunction).join('\n');
   const r = spawnSync('bash', ['-c', `set -e\nIS_WINDOWS=${windows ? 1 : 0}\n${functions}\n${ROOT_BUILDERS[host]} "${windows ? ROOT : src}" "${root}"`],
     { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: path.join(tmp, 'home') } });

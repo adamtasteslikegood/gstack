@@ -44,6 +44,7 @@
 #   ~/.copilot/skills/gstack*     — gstack-managed GitHub Copilot CLI skills
 #   ~/.gemini/antigravity-cli/skills/gstack* — gstack-managed Antigravity CLI skills
 #   ~/.gemini/skills/gstack*      — gstack-managed Gemini CLI skills
+#   ~/.pi/agent/skills/gstack*    — gstack-managed Pi skills
 #   harness registrations         — every file gstack-harness wrote into OpenClaw,
 #                                   Hermes, a Dot or another harness (from its
 #                                   ledger; edited files move to a backup), and
@@ -404,7 +405,7 @@ _symlink_points_to_gstack() {
   if _is_safe_root "$STATE_DIR" && _is_at_or_above "$STATE_DIR/render" "$_abs"; then return 0; fi
   if _is_safe_root "$_STATE_DIR_REAL" && _is_at_or_above "$_STATE_DIR_REAL/render" "$_abs"; then return 0; fi
   for _root in "${_abs%/*/SKILL.md}" "${_abs%/.agents/skills/*}" "${_abs%/.factory/skills/*}" "${_abs%/.cursor/skills/*}" \
-    "${_abs%/.opencode/skills/*}" "${_abs%/.copilot/skills/*}" "${_abs%/.agy/skills/*}" "${_abs%/.gemini-cli/skills/*}" "${_abs%/.kiro/skills/*}"; do
+    "${_abs%/.opencode/skills/*}" "${_abs%/.copilot/skills/*}" "${_abs%/.agy/skills/*}" "${_abs%/.gemini-cli/skills/*}" "${_abs%/.pi-cli/skills/*}" "${_abs%/.kiro/skills/*}"; do
     if [ "$_root" != "$_abs" ] && [ -f "$_root/VERSION" ] && [ -f "$_root/setup" ] && [ -f "$_root/bin/gstack-relink" ]; then
       return 0
     fi
@@ -927,6 +928,7 @@ _build_plan() {
   _plan_host_skills_dir "$HOME/.copilot/skills" "copilot"
   _plan_host_skills_dir "$HOME/.gemini/antigravity-cli/skills" "agy"
   _plan_host_skills_dir "$HOME/.gemini/skills" "gemini"
+  _plan_host_skills_dir "$HOME/.pi/agent/skills" "pi"
 
   if [ -n "$_GIT_ROOT" ] && [ "$KEEP_STATE" -eq 0 ]; then
     if [ -d "$_GIT_ROOT/.gstack" ] && [ "$(_path_id "$_GIT_ROOT/.gstack")" != "$(_path_id "$STATE_DIR")" ]; then
