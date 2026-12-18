@@ -126,7 +126,7 @@ incomplete coverage, which blocks until the reviewer is rerun.
 <a id="rounds-per-pull-request"></a>
 ### Rounds per pull request (R51, GST-2673)
 
-The two-round cap is per branch and pull request, counted across every head,
+Under `review_cap_mode=convergence` (default), continuation past two rounds is evidence-gated on strictly falling unique root causes and severity (zero round-count stops or round-count approvals); under `review_cap_mode=fixed2` opt-out, the hard two-round cap applies per branch and pull request, counted across every head,
 every `/gstack-ship` run (pre-PR and post-PR), fresh `--run` IDs, and every
 reader. Each run used to start its own count before a PR existed, so a branch
 restarted pre-PR could run three or more review rounds. The count now combines
@@ -144,6 +144,29 @@ behind this rule ([prereg](evals/pr-round-count-prereg.md)), a diff-only re-chec
 caught 22 of 24 planted faults but none of 8 real faults that full rounds had
 caught on another crew's PRs.
 
+<a id="review-cap-mode-switches"></a>
+#### Restoring the two-round cap: switches and precedence
+
+Every live CLI entrypoint (`gstack-review-plan`, `gstack-review-dispatch`,
+`gstack-ship-receipt`, and `gstack-breaker`) resolves the active review cap mode
+through `resolveReviewCapMode()` in `lib/review-convergence-bridge.ts` in strict
+top-to-bottom precedence. The first matching rule wins:
+
+| Precedence | Switch | Values restoring `fixed2` (`fix_round=0/2`) | Notes |
+|---|---|---|---|
+| 1 | `GSTACK_REVIEW_CONVERGENCE_ROLLBACK` | `1`, `true`, `yes` (case-insensitive, trimmed) | Highest priority (`env:rollback`, `rollbackActive=true`). Overrides every lower switch, including `GSTACK_REVIEW_CAP_MODE=convergence` and `config.yaml`. |
+| 2 | `GSTACK_CONVERGENCE_DISABLED` | `1`, `true`, `yes` (case-insensitive, trimmed) | Overrides `GSTACK_REVIEW_CONVERGENCE_PILOT`, `GSTACK_REVIEW_CAP_MODE`, and `config.yaml` (`env:disabled`). |
+| 3 | `GSTACK_REVIEW_CONVERGENCE_PILOT` | `0`, `false`, `off`, `no` (case-insensitive, trimmed) | Overrides `GSTACK_REVIEW_CAP_MODE` and `config.yaml` (`env:pilot_off`). Truthy values (`1`, `true`) do not override lower `fixed2` settings. |
+| 4 | `GSTACK_REVIEW_CAP_MODE` | `fixed2`, or any non-empty value other than `convergence` | Overrides `config.yaml`. `convergence` selects `env:convergence` (`fix_round=0/unbounded`) even when `config.yaml` holds `fixed2`; unrecognized non-empty values fail closed to `fixed2` (`env:invalid_fail_closed`). |
+| 5 | `<state root>/config.yaml` `review_cap_mode` | `fixed2`, or unreadable/symlink/>1 MiB/unrecognized value | Managed via `bin/gstack-config set review_cap_mode fixed2\|convergence` (which rejects other values). Hand-edited invalid or unreadable files fail closed to `fixed2` (`config:invalid_fail_closed`). |
+| 6 | Default (all unset/absent) | — | Resolves to `convergence` (`default_on`, `fix_round=0/unbounded`). |
+
+Two narrower scopes also enforce a finite cap without changing global config:
+- **Per-run circuit breaker flag:** `gstack-breaker init --max-fix-rounds 2` sets `fix_round=0/2` for that breaker run even under `convergence`. When any `fixed2` or rollback switch above is active, `effectiveMaxFixRounds()` in `lib/breaker.ts` clamps to `min(--max-fix-rounds, 2)` so a higher flag cannot exceed two rounds.
+- **Per-branch persisted convergence state:** `<state root>/projects/<slug>/review-convergence/<branchKey>.json` (`pilot_config.rollback_state.active=true`, `pilot_config.review_cap_mode="fixed2"`, `pilot_config.pilot_enabled=false`, finite `pilot_config.max_rounds`, or corrupt/symlink/oversize state) is evaluated fail-closed by branch convergence gates after `resolveReviewCapMode()` and halts continuation on that branch without altering `gstack-breaker` defaults.
+
+Pure evaluator helpers in `lib/review-convergence.ts` inspect only environment variables: `isConvergencePilotEnabled()` inspects `GSTACK_CONVERGENCE_DISABLED`, `GSTACK_REVIEW_CONVERGENCE_PILOT`, and `GSTACK_REVIEW_CAP_MODE`, `isRollbackEnvActive()` inspects `GSTACK_REVIEW_CONVERGENCE_ROLLBACK`, and `buildPilotPolicyConfig()` combines all four; CLI tools always resolve through `resolveReviewCapMode()` so `config.yaml` and fail-closed validation apply uniformly.
+
 1. **Count.** `gstack-ship-receipt history --pr <n>` adds up the rounds the PR
    body records (full and scoped passes; a fix-check is no round and shows as
    `fix_checks=`; a run listed twice counts once) while `lib/branch-review-rounds.ts`
@@ -158,8 +181,12 @@ caught on another crew's PRs.
    prints `PR_REVIEW_ROUTE: first (branch round ledger unreadable: …)` only if
    reading the branch ledger throws. Once a PR is open, `gstack-ship-receipt
    history` prints `PR_REVIEW_HISTORY:`, `PR_REVIEW_FLAGS:`, and
-   `PR_REVIEW_ROUTE:`. `gstack-review-plan --json` also
-   exposes `branch_round_cap` and `review_evidence`. A re-check that carried a
+   `PR_REVIEW_ROUTE:` (pass `--pr-only` to read PR-body rounds without merging
+   local branch ledger rounds; pre-dispatch open-PR hydration reads PR-body
+   history only and excludes the active run's own in-flight started stub up to
+   `--pass` so local current-run passes are never fed back as `--prior-rounds`).
+   `gstack-review-plan --json` also exposes `branch_round_cap` and
+   `review_evidence`. A re-check that carried a
    receipt before this rule adds no round. A `/gstack-ship` body post keeps the
    live `gstack-receipt-runs` block (`lib/gstack-post.ts`), so earlier runs and
    started stubs stay countable. Any runs block the posted body brings in its own
@@ -419,7 +446,7 @@ stop goes to the owner as before. Every other stop still stops.
 
 | Class | Qualifies when | What happens next |
 |---|---|---|
-| `scoped-fix-check` | Removed with fix-check grants (GST-3562 part 4). | `record` refuses it (exit 3): a stop after round 2 goes to the lane's Captain, who ships it with notes or parks it. |
+| `scoped-fix-check` | Removed with fix-check grants (GST-3562 part 4). | `record` refuses it (exit 3): a convergence or `fixed2` cap stop goes to the lane's Captain, who ships it with notes or parks it. |
 | `test-timeout-fix` | Every changed line is in a test file and only raises a timeout value: the value of a timeout key (`timeout: 5_000`, `setDefaultTimeout(5_000)`, `--timeout=5000`) or bun's and jest's trailing per-test argument, only on the line that opens the test call itself (`test('…', () => {…}, 30_000);`, likewise `it(` and `describe(`). A multi-line test's closing `}, 30_000);` does not qualify and stops for the owner. A line with `expect`, `assert` or a comparison never qualifies. | The gate scan's relaxation finding takes the printed `GATE_DISPOSITION: kept` reason instead of `open`. |
 | `pregate-flake-rerun` | One rerun of a failed pregate case at the same tree (CREW rule 16). One per branch. | Green counts as flaky. Red again is a real failure. |
 | `autoplan-regate` | An edit to the plan file made after the owner's answer, or after the revise that took their changes, while the reviewed plan itself is unchanged. The edit only adds lines, all inside the plan's `## ELI5` section (an added `## ELI5` heading opens one), and no added line holds a number or a word for spend, cost, budget, price, cap, credits, limit, max, arm, model, judge, verdict, threshold, bar, trial, sample, stop rule, paid or eval. A removed or reworded line, or a line added anywhere else, goes to the owner. The carry exports the reviewed plan, so the added explanation is never built. | `gstack-autoplan` carries the owner's words (`reason=no-stop autoplan-regate: …`) and writes `<run>/no-stop.json`. `gstack-no-stop import` adds it to the branch's ledger. |
@@ -782,8 +809,8 @@ whether a check passes, code that decides who gets in, and code that handles
 secrets. When a diff touches one of these, `gstack-review-plan` dispatches one
 more reader, `targeted`, at every depth, light included. It reads the whole
 diff, fixtures and tests included, with the blocks of
-`review/specialists/targeted.md` for the classes that hit, and it runs in Step
-11 beside the native adversarial pass and the outside voice (GST-257).
+`review/specialists/targeted.md` for the classes that hit, and it runs in the pass's `specialists` stage alongside specialist readers on the merge base (and in Step
+11's `voices` stage on `NEXT: targeted` or `NEXT: voices`, GST-257).
 
 `lib/review-targeted.ts` decides the classes from added and deleted lines, so
 removing a cap, a check or a redaction counts. Docs and tests paths never count,
@@ -839,10 +866,10 @@ is a stamp under the base policy's stamp rule (`stamp_files`, `stamp_paths`, `st
 the version file, manifests, lockfiles and the CHANGELOG re-heading or fragment fold, the rule
 the tree receipt uses) is left out of that change (GST-1689). A docs-only change after the read
 (TODOS.md included) carries the record only
-when it changes no binary file, adds no numeric claim, touches no results, prereg or eval path,
-and names no money, security, secret or auth topic (GST-1195). Every verify
+when it changes no binary file, adds or modifies no numeric claim (unchanged pre-existing numeric claims kept in exact order per claim-bearing sentence within the same diff change block—line-by-line or across a single reflowed prose paragraph, preserving qualifying context across semicolons and whole-line checks on data files and tables while ignoring edits to unrelated non-claim sibling sentences—do not count as new claims; currency-bearing lines still count as claims), touches no results, prereg or eval path,
+and names no money, security, secret or auth topic (GST-1195). Every `verify --targeted-out`
 removes `--targeted-out` before it writes a record, so an earlier run's record never reaches
-Step 19. `write` and `carry` (which rescans the gate at the new head) also
+Step 19 (omit `--targeted-out` only on a separate Step 11 voices-only verify or a Pass 2+ verify where the plan printed `SKIP: targeted (already read this product patch)`). `write` and `carry` (which rescans the gate at the new head) also
 refuse a receipt whose head needs a class no `done` record covers (`RECEIPT_INVALID`,
 `RECEIPT_CARRY_REFUSED`). The queue refuses the same receipts at `ready` (#3859).
 `gstack-ship-queue ready`, `train build` and `land` print
@@ -1066,10 +1093,10 @@ puts in the receipt:
 | `review_loop.unbound` | what could not bind (GST-1168), each printed as `REVIEW_SCOPE_UNBOUND: <what>: <why>`: a row with no start token and no readable time, a `pN` ledger with no review row of pass N (a fix-check ledger in a `pN` directory is not a pass ledger, GST-1775), a row finding's `ledger_id` no ledger collected, a `Review-Finding` trailer naming nothing; absent when 0 |
 | `review_loop.ledgers_read` | dispatch ledgers the count read; absent under `--no-ledger` |
 | `review_loop.review_complete` | whether every decoupled-stage completion prerequisite holds ([`lib/review-stages.ts`](../lib/review-stages.ts); absent under `--no-ledger`): at least one mandatory stage exists, the working tree is clean, every mandatory stage is bound to `review_tree` (`incomplete_stages` and `stale_stages` empty), and collected findings are cleanly judged (`judgeOk`: no rejected or mismatched judgment and no unjudged output). When `false`, `REVIEW_LOOP:` appends `review_complete=no incomplete=<n> stale=<n>` (bound-but-unjudged runs emit `review_complete=no incomplete=0 stale=0`) and `gstack-ship-receipt write` refuses per the refusal order below |
-| `review_loop.review_tree` | the exact checkout tree fingerprint `<HEAD^{tree} SHA> <checkout realpath>` from `checkoutTree()` ([`lib/review-brief.ts`](../lib/review-brief.ts)) evaluated for decoupled review stages; `write` compares the full string (so the same tree reviewed from another checkout path refuses) and refuses with [`STAGE_RESUME_STALE_TREE`](../crew/docs/troubleshooting.md#stage-resume-stale-tree) on a dirty working tree, a missing `review_tree` when `review_complete: true` or `review_tree` is present, or a fingerprint mismatch |
-| `review_loop.bound_stages` | reader keys verified clean on exact `review_tree` (from `evaluateRunStages` in [`lib/review-stages.ts`](../lib/review-stages.ts)) |
+| `review_loop.review_tree` | the checkout tree fingerprint `<HEAD^{tree} SHA> <checkout realpath>` from `checkoutTree()` ([`lib/review-brief.ts`](../lib/review-brief.ts)) evaluated for decoupled review stages; `write` compares the full string (so the same tree reviewed from another checkout path refuses) and carries cleanly bound stages across proven `behavior=0` pure base merges (byte-identical PR diff), release stamps (including valid post-review `changelog_fragments` entries when `product_patch_id` matches and secret/mode checks pass), and/or Step 14.5 plain-docs-only updates via [`lib/review-stage-carry.ts`](../lib/review-stage-carry.ts), [`lib/review-stages-validate.ts`](../lib/review-stages-validate.ts), and [`lib/ship-receipt-depth.ts`](../lib/ship-receipt-depth.ts), refusing with [`STAGE_RESUME_STALE_TREE`](../crew/docs/troubleshooting.md#stage-resume-stale-tree) on a dirty working tree, a missing `review_tree`, or any other fingerprint mismatch |
+| `review_loop.bound_stages` | reader keys verified clean on exact `review_tree` or cleanly carried across a proven `behavior=0` pure base merge, release stamps (including valid post-review `changelog_fragments` entries), and/or Step 14.5 plain-docs-only update via `checkStageTreeCarry` ([`lib/review-stage-carry.ts`](../lib/review-stage-carry.ts), called from `evaluateRunStages` in [`lib/review-stages.ts`](../lib/review-stages.ts)) |
 | `review_loop.incomplete_stages` | mandatory stages missing, uncollected, unavailable, blocked, or unverified on `review_tree`; causes `write` to refuse with [`RECEIPT_REVIEW_INCOMPLETE`](../crew/docs/troubleshooting.md#receipt-review-incomplete) unless a truthy `blocked` (`RECEIPT_INVALID`) or non-empty `stale_stages` (`STAGE_RESUME_STALE_TREE`) takes precedence |
-| `review_loop.stale_stages` | mandatory stages invalidated by a changed or mismatched tree (`tree_changed`), uncommitted tracked edits (`dirty_working_tree`), or an unbound render tree (`missing_tree_binding`; [`lib/review-stages.ts`](../lib/review-stages.ts)); causes `write` to refuse with [`STAGE_RESUME_STALE_TREE`](../crew/docs/troubleshooting.md#stage-resume-stale-tree) ahead of `incomplete_stages` (after any truthy `blocked`, which refuses `RECEIPT_INVALID`) |
+| `review_loop.stale_stages` | mandatory stages invalidated by a tree change that does not prove a `behavior=0` pure base merge and/or Step 14.5 plain-docs-only carry (`tree_changed`, and on exact-tree `gstack-review-dispatch resume` any tree edit), uncommitted tracked edits (`dirty_working_tree`), or an unbound render tree (`missing_tree_binding`; [`lib/review-stages.ts`](../lib/review-stages.ts)); causes `write` to refuse with [`STAGE_RESUME_STALE_TREE`](../crew/docs/troubleshooting.md#stage-resume-stale-tree) ahead of `incomplete_stages` (after any truthy `blocked`, which refuses `RECEIPT_INVALID`) |
 | `REVIEW_SCOPE_VOIDED:` (stderr, not a receipt field) | an abandoned pass (GBEV-3): a `pN` ledger never judged that no row names, replaced by a later `pM` ledger (M > N) that was judged or is named. Its findings are left out of every count above instead of counting as unbound and unrecorded. A fix-check ledger and the last pass are never voided |
 | `REVIEW_ROWS_MISSING:` (stderr, not a receipt field) | dispatch ledgers of this run hold reader output that no review-log row of the run records (HARN-109): with no `via: ship` row since `--since`, every pass ledger; otherwise a `pN` ledger with no `review` row of pass N, or more fix-check ledgers than `review-fix-check` rows. Step 9.4's persistence never ran for those readers, so a stop, a fix-check grant or finish cannot bind them; log each pass and fix-check with `gstack-review-log --start`/`--finish`, and never hand-run a reader |
 
@@ -1098,9 +1125,11 @@ false` with neither non-empty stage list (including bound-but-unjudged runs
 emitting `review_complete=no incomplete=0 stale=0`) also refuses with
 `RECEIPT_INVALID`; (2) after open-blocker checks, explicit `--review-stages
 <json|@file>`, `--review-ledger <file>`, and `--review-manifest <file>` inputs
-validate clean-tree and exact-tree binding via
-[`lib/review-stages-validate.ts`](../lib/review-stages-validate.ts)
-(`STAGE_RESUME_STALE_TREE` on dirty, mismatched, or stale trees;
+validate clean-tree binding (exact tree, or proven `behavior=0` pure base merge
+and/or Step 14.5 plain-docs-only carry via `checkStageTreeCarry`) through
+[`lib/review-stages-validate.ts`](../lib/review-stages-validate.ts) and
+[`lib/review-stage-carry.ts`](../lib/review-stage-carry.ts)
+(`STAGE_RESUME_STALE_TREE` on dirty, uncarried mismatched, or stale trees;
 `RECEIPT_REVIEW_INCOMPLETE` on incomplete stages, `!review_complete`
 including unjudged findings, or a pass ledger lacking both a sibling
 `pass-manifest.json` and `--review-manifest`); (3) on `--review-loop`,
@@ -1111,7 +1140,8 @@ with [`RECEIPT_REVIEW_INCOMPLETE`](../crew/docs/troubleshooting.md#receipt-revie
 (4) when `--review-loop` sets `review_complete: true` or includes
 `review_tree`, a dirty working tree, a missing `review_tree`, or a
 `review_tree` that does not match `<HEAD^{tree} SHA> <checkout realpath>`
-refuses with
+(unless cleanly carried across a proven `behavior=0` pure base merge and/or
+Step 14.5 plain-docs-only update via `checkStageTreeCarry`) refuses with
 [`STAGE_RESUME_STALE_TREE`](../crew/docs/troubleshooting.md#stage-resume-stale-tree).
 
 Beside the counters, `write` records `review_depth` (the depth, runtime lines,
@@ -1254,15 +1284,15 @@ and a later reader agree on what was flagged:
 <a id="porting-a-contributors-work"></a>
 ## Crediting a contributor's lines
 
-Outside PRs, other than docs-only PRs for people, are rewritten from main rather than
-ported ([CONTRIBUTING.md](../CONTRIBUTING.md#how-a-contributors-pr-lands)). When a rewrite
-carries a contributor's lines over unchanged, the commit that carries them credits them.
-Pass the contributor's PR commits as the range, fetched as a ref and never checked out
-(`git fetch origin +pull/<n>/head:refs/contrib/<n>`, then `origin/<base>..refs/contrib/<n>`;
-the `+` lets a re-fetch follow a force-push): the default range holds only the rewrite's
-own commits and finds no co-author. A fork's commits can name any author, so list the
-range first and `--exclude <email>` every author whose lines the commit does not carry
-before adding `--message`.
+Every outside PR — including documentation-only and typo PRs — is treated as untrusted text
+reference and rebuilt independently from `origin/main` rather than fetched, checked out, or
+merged directly ([CONTRIBUTING.md](../CONTRIBUTING.md#how-a-contributors-pr-lands)); any
+exception requires explicit review and approval from an authorized human maintainer. Clean-room
+rebuilds credit contributors by `@handle` in the PR body and changelog without fetching
+external fork branches. When porting or squashing trusted internal commits that carry another
+author's lines over unchanged, `gstack-coauthor-trailers` extracts their `Co-authored-by:`
+trailers from that internal commit range (list the range first and `--exclude <email>` any
+author whose lines the commit does not carry before adding `--message`).
 `gstack-coauthor-trailers [<range> | --base <ref>] [--message <file>]
 [--exclude <email>]...` lists every distinct author of the range's commits
 (default `origin/<base>..HEAD`) other than the checkout's own committer
@@ -1547,7 +1577,14 @@ ones, and the arm lost blockers. `bin/gstack-review-dispatch` closes both ends:
    no completed voice pass, pending Step 11 `voices` continuation on an admitted
    shared Step 9 + Step 11 manifest whose Step 9 finished cleanly on the exact same
    unchanged tree, or a
-   `targeted` manifest with no same-head `cap-refusal` stop. Any finalized round
+   `targeted` manifest with no active same-head `cap-refusal` stop—or with a
+   same-head `cap-refusal` stop strictly when zero unresolved blockers remain,
+   the working tree is clean, and every changed path since the latest completed
+   reviewed head carries a verified owner `edit:<path>` ruling (historical
+   zero-blocker `cap-refusal` stops at the same `HEAD`/tree are also superseded
+   once reconciled rounds are below the cap or a valid non-voice dispatch round
+   subsequently starts at that `HEAD`/tree, while unruled blockers, unruled edit
+   paths, dirty trees, and third full rounds stay fail-closed). Any finalized round
    or other unadmitted manifest at `2/2` refuses before mutating the pass ledger
    or manifest with `PR_ROUND_CAP`, and an unrelated manifest while an
    unconsumed unmatched review start exists refuses before mutation with

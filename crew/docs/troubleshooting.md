@@ -640,6 +640,18 @@ not written.
 **Fix.** Fix the findings file, not the claim, and log again. Omit the claimed
 fields and let the row be derived from the file.
 
+<a id="review-finish-token-missing"></a>
+### `REVIEW_FINISH_TOKEN_MISSING`
+
+**Meaning.** `gstack-review-log` received a completed `/ship` review row
+(`skill: "review"`, `via: "ship"`, `completed: true`) without a `--finish <token>`
+argument. Without the matching start token from `gstack-review-log --start review`,
+the logger cannot bind the reviewed working tree, which would leave an uncaptured
+row that breaks convergence verification and Step 11.5. Nothing was written.
+
+**Fix.** Pass `--finish <token>` using the UUID printed by `gstack-review-log --start review`
+(or stored in `pass-manifest.json` under `log_starts`) and rerun `gstack-review-log`.
+
 <a id="gate-rev-stale"></a>
 ### `GATE_REV_STALE`
 
@@ -1087,8 +1099,9 @@ base merge after the read that leaves the PR's diff alone never voids the record
 whatever files it brought in (GST-1593). A release stamp after the read (a path whose
 change is a stamp under the base policy's stamp rule) always carries the record
 (GST-1689). A docs-only change after the read carries the
-record only when it changes no binary file, adds no numeric claim, touches no
-results, prereg or eval path, and names no money, security, secret or auth topic; any other docs change
+record only when it changes no binary file, adds or modifies no numeric claim
+(unchanged pre-existing numeric claims kept in exact order per claim-bearing sentence within the same diff change block do not count as new claims; currency-bearing lines still count as claims), touches no
+results, prereg or eval path, and names no money, security, secret or auth topic (see [review policy](../../docs/review-policy.md#targeted-pass-on-money-gate-auth-and-secret-code)); any other docs change
 needs the reader again (GST-1195). With `--body`, write also refuses, writing
 nothing, a body that does not carry each line the receipt requires as one line,
 word for word: every `Ruled note: …` line `gstack-approvals rulings` prints
@@ -5632,7 +5645,22 @@ These codes come from `scripts/ubicloud/ubi-runner.sh` (GST-1220). `RECOVERED`, 
 
 **Meaning.** One or more mandatory review stages (such as security, red-team, targeted, or voices) are incomplete on the current tree. Bound functional or correctness stages stay valid for that exact tree, but the overall review remains explicitly `INCOMPLETE` and `gstack-ship-receipt write` refuses to emit a substitute receipt. **Fix.** Inspect unresolved stages with `gstack-review-dispatch stage-status --ledger <ledger> --manifest <manifest>`, resume only each unresolved stage on the exact unchanged tree with `gstack-review-dispatch resume --manifest <manifest> --reader <reader>`, collect and judge its output, verify clean, then rerun `gstack-ship-receipt write`.
 
+<a id="crossfire-flag-invalid"></a>
+### `CROSSFIRE_FLAG_INVALID`
+
+**Meaning.** An invalid or unknown flag or value was passed to `gstack-autoplan` (`--ambition`, `--crossfire`, `--seat`, or an unrecognized option). **Fix.** Pass `--ambition narrow|standard|ambitious`, `--crossfire auto|1|2|3|off`, `--seat seat-0|seat-1|seat-2` (or `native|outside`), and run `gstack-autoplan --help` to inspect supported flags.
+
+<a id="crossfire-coverage-degraded"></a>
+### `CROSSFIRE_COVERAGE_DEGRADED`
+
+**Meaning.** Fewer distinct model families completed the Adaptive Crossfire panel than planned (for example an unavailable or failed seat, offline mode, disabled outside reviews, or a 2-family roster on a 3-seat high-risk change). Consensus never marks findings `confirmed` with fewer than two distinct families, and high-risk changes surface an explicit approval-gate acknowledgment item. **Fix.** Inspect `CROSSFIRE_COVERAGE:`, configure another distinct model family or rerun the missing seat, or explicitly acknowledge the reduced coverage at the approval gate.
+
+<a id="autoplan-internal"></a>
+### `AUTOPLAN_INTERNAL`
+
+**Meaning.** `gstack-autoplan` encountered an unexpected internal error during command execution. **Fix.** Inspect the printed error detail and `attempts.jsonl`, resume from the last checkpoint (`gstack-autoplan resume --from <checkpoint>`) if needed, and report the minimal repro.
+
 <a id="stage-resume-stale-tree"></a>
 ### `STAGE_RESUME_STALE_TREE`
 
-**Meaning.** `HEAD^{tree}` changed or tracked working-tree edits exist since prior review stages were bound. Previously bound functional or security stages carry zero stale credit across tree edits, so single-stage resume and receipt writing fail closed. **Fix.** Commit or revert tracked working-tree changes and, while below the two-round branch cap, start a fresh review pass on the current committed tree (once two rounds are already recorded, dispatch stops with `PR_ROUND_CAP` for Captain/owner disposition).
+**Meaning.** `HEAD^{tree}` changed or tracked working-tree edits exist since prior review stages were bound. Single-stage `gstack-review-dispatch resume` always requires the exact unchanged tree; `gstack-review-scope summary` and `gstack-ship-receipt write` carry cleanly bound stages forward only across proven `behavior=0` pure base merges (byte-identical PR diff), release stamps (including valid post-review `changelog_fragments` entries when `product_patch_id` matches and secret/mode checks pass), and/or Step 14.5 plain-docs-only updates via `lib/review-stage-carry.ts` and `lib/ship-receipt-depth.ts`, and fail closed on any other tree edit or dirty working tree. **Fix.** Commit or revert tracked working-tree changes and, while below the two-round branch cap, start a fresh review pass on the current committed tree (once two rounds are already recorded, dispatch stops with `PR_ROUND_CAP` for Captain/owner disposition).

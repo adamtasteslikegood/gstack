@@ -10,13 +10,23 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { types as utilTypes } from 'node:util';
 import type { Env } from './approval-record';
 import { ghSpawnSync } from './gh-poll';
-import { parseRemoteUrl } from './git-host';
-import type { PrPriorTotals } from './pr-review-history';
-import { BIN_DIR, runScriptSync } from './script-invocation';
-import { runId, sameRun } from './ship-receipt';
+import { detectGitHost, parseRemoteUrl } from './git-host';
+import { isOpenFinding } from './headless-artifacts';
+import { guardBranchLedgerWrite, isAuthoritativeForChannel, isLabOriginatedRecord } from './lab-provenance';
+import { resolveAuthoritativeRowFindings } from './review-convergence-approvals';
+import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
+import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop } from './review-convergence-types';
+import { isReceiptStopPermanentWithLedger, type LocalStopMatchLike } from './review-convergence-voices';
+import { splitAgentNotes, withAgentNotes } from './agent-notes';
+import { prExternalPriorRounds, type PrPriorTotals } from './pr-review-history';
+import { extractReceipt, receiptRun, receiptRuns, runId, sameRun, type ReceiptRun } from './ship-receipt';
+import { defaultBaseBranch, isOfflineEnv } from './default-base';
+import { atomicWriteSync } from './fs-atomic';
 import { spawnSync } from './spawn-sync';
+import { withFileLock } from './spend-ledger';
 import { resolveStateRoot } from './state-root';
 
 export const START_UUID = /^[0-9a-f-]{36}$/i;
@@ -27,9 +37,21 @@ const HEX_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
 const isRank4 = (s: unknown) => typeof s === 'string' && /^(?:critical|p0)$/i.test(s.trim().replace(/^\[|\]$/g, ''));
 
 export function findingId(f: Record<string, any>): string {
-  if (typeof f.fingerprint === 'string' && f.fingerprint.trim()) return f.fingerprint.trim();
-  if (typeof f.ledger_id === 'string' && f.ledger_id.trim()) return f.ledger_id.trim();
-  return `${String(f.path ?? '?')}:${String(f.line ?? '')}:${String(f.category ?? '')}`;
+  for (const key of ['fingerprint', 'ledger_id', 'id'] as const) {
+    const v = f[key];
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (t && t !== '?::') return t;
+    }
+  }
+  const loc = typeof f.path === 'string' && f.path.trim()
+    ? f.path.trim()
+    : (typeof f.file === 'string' && f.file.trim() ? f.file.trim() : '');
+  const line = f.line !== undefined && f.line !== null ? String(f.line).trim() : '';
+  const category = typeof f.category === 'string' ? f.category.trim() : '';
+  if (loc && loc !== '?') return `${loc}:${line}:${category}`;
+  if (line || category) return `?:${line}:${category}`;
+  return '';
 }
 
 export function findingBlocks(f: Record<string, any>): boolean {
@@ -38,13 +60,69 @@ export function findingBlocks(f: Record<string, any>): boolean {
   return isRank4(f.severity) && String(f.stated?.blocks ?? '').toLowerCase() !== 'no';
 }
 
+export function makeLazyOutsideDiff(cwd?: string, base?: string, env?: Env): ((p: string) => boolean) | undefined {
+  if (!cwd) return undefined;
+  let loaded = false;
+  let fn: ((p: string) => boolean) | undefined;
+  return (p: string) => {
+    if (!loaded) {
+      loaded = true;
+      const explicit = base?.trim();
+      if (explicit) {
+        fn = prOutsideDiffChecker(cwd, explicit);
+      } else {
+        const found = defaultBaseBranch(cwd, ['origin'], { ...(env ?? process.env), GSTACK_OFFLINE: '1' });
+        if (found.branch && (!found.skipped || found.skipped.branch === found.branch)) {
+          fn = prOutsideDiffChecker(cwd, `origin/${found.branch}`);
+        } else if (!found.skipped) {
+          fn = prOutsideDiffChecker(cwd, 'main');
+        }
+      }
+    }
+    return fn ? fn(p) : false;
+  };
+}
+
+const CLOSED_BLOCKER_TOKENS = new Set(['fixed', 'auto-fixed', 'resolved', 'closed', 'verified_closed']);
+function isFindingOpenLocal(f: Record<string, any>, outsideDiff?: (p: string) => boolean): boolean {
+  const act = typeof f.action === 'string' ? f.action.trim().toLowerCase() : '';
+  const st = typeof f.status === 'string' ? f.status.trim().toLowerCase() : '';
+  const disp = typeof f.disposition === 'string' ? f.disposition.trim().toLowerCase() : '';
+  if (f.reopened === true || f.is_regression === true || act === 'open' || act === 'reopened' || st === 'open' || st === 'reopened' || st === 'new_regression' || disp === 'open') return true;
+  const hasGate = (typeof f.gate === 'string' && f.gate.trim().length > 0) || (typeof f.gate_id === 'string' && f.gate_id.trim().length > 0);
+  if (hasGate) return !(act === 'restored' && typeof f.gate === 'string' && f.gate.trim().length > 0 && f.actor === 'interactive' && (!disp || CLOSED_BLOCKER_TOKENS.has(disp)) && (!st || CLOSED_BLOCKER_TOKENS.has(st)));
+  if (act === 'deferred' && (!disp || disp === 'deferred') && (!st || st === 'deferred') && isVerifiedOutsideDeferred(f, outsideDiff)) return false;
+  const present = [act, st, disp].filter(Boolean);
+  if (present.length > 0) return !present.every(t => CLOSED_BLOCKER_TOKENS.has(t));
+  return isOpenFinding(f);
+}
+
+export function rowHasOpenBlockingFinding(row: Record<string, any>, outsideDiff?: (p: string) => boolean): boolean {
+  for (const f of Array.isArray(row.findings) ? row.findings : []) {
+    if (!f || typeof f !== 'object' || !findingBlocks(f)) continue;
+    if (isFindingOpenLocal(f, outsideDiff)) return true;
+  }
+  return false;
+}
+
+export function rowHasAnonymousOpenBlocker(row: Record<string, any>, outsideDiff?: (p: string) => boolean): boolean {
+  for (const f of Array.isArray(row.findings) ? row.findings : []) {
+    if (!f || typeof f !== 'object' || !findingBlocks(f)) continue;
+    if (isFindingOpenLocal(f, outsideDiff) && !findingId(f)) return true;
+  }
+  return false;
+}
+
 export function classifyReviewLogRowStatus(
   row: Record<string, any>,
   open: readonly string[],
+  outsideDiff?: (p: string) => boolean,
 ): 'clean' | 'issues_found' | 'stopped' {
-  if (open.length > 0 || row.status === 'issues_found') return 'issues_found';
-  const bindingState = typeof row.review_binding?.state === 'string' ? row.review_binding.state.trim().toLowerCase() : '';
   const rawStatus = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
+  const hasDerivedOpen = (typeof row.findings_open === 'number' && row.findings_open > 0)
+    || (typeof row.unresolved === 'number' && row.unresolved > 0);
+  if (open.length > 0 || rawStatus === 'issues_found' || rawStatus === 'issues_open' || hasDerivedOpen || rowHasOpenBlockingFinding(row, outsideDiff)) return 'issues_found';
+  const bindingState = typeof row.review_binding?.state === 'string' ? row.review_binding.state.trim().toLowerCase() : '';
   const cleanStatus = rawStatus === 'clean' || rawStatus === 'passed';
   if (row.completed !== true || row.converged !== true || bindingState !== 'verified' || !cleanStatus) return 'stopped';
   return 'clean';
@@ -71,14 +149,131 @@ export function withPriorPlanArgs(planArgs: readonly string[], priorRounds: numb
   return out;
 }
 
-export function readLedgerFileJson<T extends { v: 1; branch: string; slug: string; updated_at: string; rounds: unknown[]; stops: unknown[]; voice_slots?: unknown[]; external_prior_rounds?: number; external_prior_full?: number }>(
+export interface BranchLedgerFileBase {
+  v: 1;
+  branch: string;
+  slug: string;
+  updated_at: string;
+  rounds: unknown[];
+  stops: unknown[];
+  voice_slots?: unknown[];
+  external_prior_rounds?: number;
+  external_prior_full?: number;
+  external_prior_stop_locked?: true;
+  external_prior_hard_stop_locked?: boolean;
+}
+
+export interface LedgerLockOptions {
+  timeoutMs?: number;
+  staleMs?: number;
+}
+
+const heldLedgerLocks = new Set<string>();
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as { then?: unknown }).then === 'function';
+}
+
+function validateLockOptions(lockOpts?: LedgerLockOptions): void {
+  if (lockOpts?.timeoutMs !== undefined && (!Number.isFinite(lockOpts.timeoutMs) || lockOpts.timeoutMs < 0)) {
+    throw new RangeError(`invalid ledger lock timeoutMs: ${String(lockOpts.timeoutMs)}`);
+  }
+  if (lockOpts?.staleMs !== undefined && (!Number.isFinite(lockOpts.staleMs) || lockOpts.staleMs < 0)) {
+    throw new RangeError(`invalid ledger lock staleMs: ${String(lockOpts.staleMs)}`);
+  }
+}
+
+function runSyncLockCallback<T>(fn: () => T, label: string): T {
+  const result = fn();
+  if (isThenable(result)) {
+    if (result instanceof Promise) result.catch(() => {});
+    throw new TypeError(`${label} callback must be synchronous`);
+  }
+  return result;
+}
+
+function resolveLedgerDirSync(rawDir: string): string {
+  const root = path.parse(rawDir).root;
+  const sepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const rest = root ? rawDir.slice(root.length) : rawDir;
+  let cur = root || fs.realpathSync.native(process.cwd());
+  for (const seg of rest.split(sepRe)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(fs.realpathSync.native(cur));
+      continue;
+    }
+    cur = path.join(cur, seg);
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      cur = fs.realpathSync.native(cur);
+    }
+  }
+  fs.mkdirSync(cur, { recursive: true, mode: 0o700 });
+  return fs.realpathSync.native(cur);
+}
+
+function withResolvedLedgerLock<T>(
+  file: string,
+  fn: (resolvedFile: string) => T,
+  label: string,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (!file || !file.trim()) {
+    throw new Error('branch review round ledger path must be non-empty');
+  }
+  const base = path.basename(file);
+  if (!base || base === '.' || base === '..') {
+    throw new Error(`invalid branch review round ledger path: ${file}`);
+  }
+  validateLockOptions(lockOpts);
+  const target = path.join(resolveLedgerDirSync(path.dirname(file)), base);
+  const mapKey = process.platform === 'win32' ? target.toLowerCase() : target;
+  if (heldLedgerLocks.has(mapKey)) {
+    return runSyncLockCallback(() => fn(target), label);
+  }
+  return withFileLock(target, () => {
+    heldLedgerLocks.add(mapKey);
+    try {
+      return runSyncLockCallback(() => fn(target), label);
+    } finally {
+      heldLedgerLocks.delete(mapKey);
+    }
+  }, lockOpts);
+}
+
+export function withLedgerFileLock<T>(
+  file: string,
+  fn: () => T,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (utilTypes.isAsyncFunction(fn)) {
+    throw new TypeError('withLedgerFileLock callback must be synchronous');
+  }
+  return withResolvedLedgerLock(file, () => fn(), 'withLedgerFileLock', lockOpts);
+}
+
+export function readLedgerFileJson<T extends BranchLedgerFileBase>(
   file: string,
   branch: string,
   slug: string,
 ): T {
   const empty = (): T => ({ v: 1, branch, slug, updated_at: new Date().toISOString(), rounds: [], stops: [] }) as unknown as T;
-  if (!fs.existsSync(file)) return empty();
-  const raw = fs.readFileSync(file, 'utf8').trim();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8').trim();
+  } catch (err: any) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return empty();
+    throw err;
+  }
   if (!raw) return empty();
   const parsed = JSON.parse(raw) as Partial<T>;
   if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.rounds) || !Array.isArray(parsed.stops)) {
@@ -94,18 +289,63 @@ export function readLedgerFileJson<T extends { v: 1; branch: string; slug: strin
     ...(Array.isArray(parsed.voice_slots) && parsed.voice_slots.length > 0 ? { voice_slots: parsed.voice_slots } : {}),
     ...(typeof parsed.external_prior_rounds === 'number' && parsed.external_prior_rounds > 0 ? { external_prior_rounds: parsed.external_prior_rounds } : {}),
     ...(typeof parsed.external_prior_full === 'number' && parsed.external_prior_full > 0 ? { external_prior_full: parsed.external_prior_full } : {}),
+    ...(parsed.external_prior_stop_locked === true ? { external_prior_stop_locked: true } : {}),
+    ...(typeof parsed.external_prior_hard_stop_locked === 'boolean' ? { external_prior_hard_stop_locked: parsed.external_prior_hard_stop_locked } : {}),
   } as unknown as T;
 }
 
-export function writeLedgerFileJson(file: string, ledger: { updated_at: string }): void {
+function writeLedgerFileJsonUnlocked<
+  T extends { updated_at: string; v?: unknown; rounds?: unknown[]; stops?: unknown[]; external_prior_stop_locked?: unknown },
+>(
+  file: string,
+  ledger: T,
+  env: Env = process.env,
+): void {
+  guardBranchLedgerWrite(file, ledger, env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   ledger.updated_at = new Date().toISOString();
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  atomicWriteSync(file, JSON.stringify(ledger, null, 2) + '\n', { mode: 0o600 });
 }
 
-export function parsePlanHistoryArgs(args: readonly string[]): { priorRounds: number; priorFull: number; pass: number; last: 'none' | 'full' } {
+export function writeLedgerFileJson<
+  T extends { updated_at: string; v?: unknown; rounds?: unknown[]; stops?: unknown[]; external_prior_stop_locked?: unknown },
+>(
+  file: string,
+  ledger: T,
+  env: Env = process.env,
+  lockOpts?: LedgerLockOptions,
+): void {
+  validateLockOptions(lockOpts);
+  if (ledger.v !== 1) {
+    guardBranchLedgerWrite(file, ledger, env);
+  }
+  withResolvedLedgerLock(file, (target) => {
+    writeLedgerFileJsonUnlocked(target, ledger, env);
+  }, 'writeLedgerFileJson', lockOpts);
+}
+
+export function updateLedgerFileJson<T extends BranchLedgerFileBase>(
+  file: string,
+  branch: string,
+  slug: string,
+  mutate: (ledger: T) => boolean | void,
+  env: Env = process.env,
+  lockOpts?: LedgerLockOptions,
+): T {
+  if (utilTypes.isAsyncFunction(mutate)) {
+    throw new TypeError('updateLedgerFileJson callback must be synchronous');
+  }
+  return withResolvedLedgerLock(file, (target) => {
+    const ledger = readLedgerFileJson<T>(target, branch, slug);
+    const shouldWrite = runSyncLockCallback(() => mutate(ledger), 'updateLedgerFileJson');
+    if (shouldWrite !== false) {
+      writeLedgerFileJsonUnlocked(target, ledger, env);
+    }
+    return ledger;
+  }, 'updateLedgerFileJson', lockOpts);
+}
+
+export function parsePlanHistoryArgs(args: readonly string[]): { priorRounds: number; priorFull: number; pass: number; last: 'none' | 'full'; blockingOpen: boolean } {
   const readInt = (flag: string): number => {
     const i = args.indexOf(flag);
     if (i < 0 || i + 1 >= args.length) return 0;
@@ -119,17 +359,34 @@ export function parsePlanHistoryArgs(args: readonly string[]): { priorRounds: nu
     priorFull: readInt('--prior-full'),
     pass: readInt('--pass'),
     last: lastVal === 'full' ? 'full' : 'none',
+    blockingOpen: args.includes('--blocking-open'),
   };
 }
 
-export function rowOpenBlockers(row: Record<string, any>): string[] {
+export function rowOpenBlockers(row: Record<string, any>, outsideDiff?: (p: string) => boolean): string[] {
   const open: string[] = [];
   for (const f of Array.isArray(row.findings) ? row.findings : []) {
     if (!f || typeof f !== 'object' || !findingBlocks(f)) continue;
-    const act = typeof f.action === 'string' ? f.action.trim().toLowerCase() : '';
-    if (!act || act === 'open') open.push(findingId(f));
+    if (isFindingOpenLocal(f, outsideDiff)) {
+      const id = findingId(f);
+      if (id) open.push(id);
+    }
   }
   return [...new Set(open)];
+}
+
+function resolveRowFindingsIfDerived(
+  row: Record<string, any>,
+  findingsCtx?: { stateRoot: string; cwd: string },
+): { row: Record<string, any>; failed: boolean } {
+  const needs = row.status_source === 'derived'
+    || (row.findings_file !== undefined && row.findings_file !== null)
+    || (row.findings_sha256 !== undefined && row.findings_sha256 !== null)
+    || typeof row.findings === 'number';
+  if (!needs || !findingsCtx) return { row, failed: false };
+  const res = resolveAuthoritativeRowFindings(row, findingsCtx.stateRoot, findingsCtx.cwd);
+  if (!res.ok) return { row, failed: true };
+  return { row: res.findings.length > 0 ? { ...row, findings: res.findings } : row, failed: false };
 }
 
 const rowCommitKey = (r: Record<string, any>): string =>
@@ -143,76 +400,266 @@ const rowTreeKey = (r: Record<string, any>): string => {
   return '';
 };
 
+const NON_EXECUTED_VOICE_STATUS = new Set([
+  'unavailable', 'disabled', 'skipped', 'unverified', 'error', 'failed',
+  'timeout', 'timed_out', 'off', 'not_run', 'not-run', 'aborted',
+  'cancelled', 'canceled', 'pending', 'in_progress', 'started', 'none',
+]);
+const COMPLETED_VOICE_STATUS = new Set(['clean', 'passed', 'issues_found']);
+
+function hasExecutedShipVoiceProvenance(r: Record<string, any>): boolean {
+  const outsideStatus = typeof r.outside_status === 'string' ? r.outside_status.trim().toLowerCase() : '';
+  const rawStatus = typeof r.status === 'string' ? r.status.trim().toLowerCase() : '';
+  const rawSource = typeof r.source === 'string' ? r.source.trim().toLowerCase() : '';
+  const rawProvider = typeof r.outside_provider === 'string' ? r.outside_provider.trim().toLowerCase() : '';
+  const rawGate = typeof r.gate === 'string' ? r.gate.trim().toLowerCase() : '';
+  const hasFindings = Array.isArray(r.findings) && r.findings.length > 0;
+  if (!hasFindings && outsideStatus !== 'completed') {
+    if (NON_EXECUTED_VOICE_STATUS.has(rawStatus) || NON_EXECUTED_VOICE_STATUS.has(outsideStatus)) return false;
+    if (rawGate === 'skipped') return false;
+    if (r.completed !== true && !COMPLETED_VOICE_STATUS.has(rawStatus)) return false;
+  }
+  const hasProviderOrSource = (rawSource.length > 0 && rawSource !== 'none')
+    || (rawProvider.length > 0 && rawProvider !== 'none')
+    || outsideStatus === 'completed';
+  const hasPhase = typeof r.phase === 'string' && /^(?:adversarial|edge-case|structured)$/i.test(r.phase.trim());
+  const hasPass = typeof r.pass === 'number' && Number.isInteger(r.pass) && r.pass > 0;
+  const hasStep11Meta = (rawGate.length > 0 && rawGate !== 'skipped')
+    || (typeof r.tier === 'string' && r.tier.trim().length > 0);
+  const hasAttributedFinding = Array.isArray(r.findings) && r.findings.some(
+    (f: unknown) => !!f && typeof f === 'object' && !Array.isArray(f) && (
+      (typeof (f as Record<string, unknown>).ledger_id === 'string' && String((f as Record<string, unknown>).ledger_id).trim().length > 0)
+      || (typeof (f as Record<string, unknown>).raised_by === 'string' && String((f as Record<string, unknown>).raised_by).trim().length > 0)
+    ),
+  );
+  return hasProviderOrSource || hasPhase || hasPass || hasStep11Meta || hasAttributedFinding;
+}
+
+interface CoveringReviewEntry {
+  key: string;
+  commit: string;
+  commitShort: string;
+  tree: string;
+  startWtree: string;
+  endWtree: string;
+  pass?: number;
+  movedCommit: boolean;
+}
+
+interface ParsedVoiceRow {
+  row: Record<string, any>;
+  commit: string;
+  tree: string;
+  startWtree: string;
+  endWtree: string;
+  pass?: number;
+  standaloneEligible: boolean;
+}
+
+function reviewCoversVoice(cov: CoveringReviewEntry, v: ParsedVoiceRow): boolean {
+  if (cov.movedCommit) return false;
+  if (cov.pass !== undefined && v.pass !== undefined) {
+    if (cov.pass !== v.pass) return false;
+    if (
+      cov.commit === v.commit
+      || cov.commitShort === v.commit.slice(0, 7)
+      || (!!v.tree && (v.tree === cov.tree || v.tree === cov.startWtree || v.tree === cov.endWtree))
+      || (!!v.startWtree && (v.startWtree === cov.startWtree || v.startWtree === cov.tree || v.startWtree === cov.endWtree))
+      || (!!v.endWtree && (v.endWtree === cov.startWtree || v.endWtree === cov.tree || v.endWtree === cov.endWtree))
+    ) return true;
+  }
+  if (cov.startWtree && (v.tree === cov.startWtree || v.startWtree === cov.startWtree || v.endWtree === cov.startWtree)) return true;
+  if (cov.commit === v.commit || cov.commitShort === v.commit.slice(0, 7)) return true;
+  if (v.tree && (v.tree === cov.tree || v.tree === cov.endWtree)) return true;
+  if (v.startWtree && (v.startWtree === cov.tree || v.startWtree === cov.endWtree)) return true;
+  if (v.endWtree && (v.endWtree === cov.tree || v.endWtree === cov.endWtree)) return true;
+  return false;
+}
+
 export function readShipReviewRows(
   reviewLogPath: string,
-  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string> } = {},
+  opts: { dispatchedCommits?: ReadonlySet<string>; dispatchedTrees?: ReadonlySet<string>; stateRoot?: string; cwd?: string; base?: string; env?: Env } = {},
 ): Record<string, any>[] {
+  const findingsCtx = opts.stateRoot && opts.cwd ? { stateRoot: opts.stateRoot, cwd: opts.cwd } : undefined;
+  const outsideDiff = makeLazyOutsideDiff(opts.cwd, opts.base, opts.env);
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return []; }
-  const deduped = new Map<string, Record<string, any>>();
-  const coveredCommits = new Set<string>();
-  const coveredTrees = new Set<string>();
-  const voiceRows: Array<{ row: Record<string, any>; commit: string; tree: string }> = [];
-  for (const line of text.split('\n')) {
+  const deduped = new Map<string, { idx: number; row: Record<string, any> }>();
+  const coveringReviews = new Map<string, CoveringReviewEntry>();
+  const shipReviewCommits = new Set<string>();
+  const shipReviewTrees = new Set<string>();
+  const hasDispatchedFor = (chanPrefix: string): boolean => {
+    const sets = [opts.dispatchedCommits, opts.dispatchedTrees];
+    for (const s of sets) {
+      if (!s || s.size === 0) continue;
+      for (const entry of s) {
+        if (entry.startsWith('lab:') || entry.startsWith('stable:')) {
+          if (entry.startsWith(chanPrefix)) return true;
+        } else {
+          // Direct unit-test callers may pass unprefixed hashes (stable channel default).
+          if (chanPrefix === 'stable:') return true;
+        }
+      }
+    }
+    return false;
+  };
+  const matchesDispatchedSet = (chanPrefix: string, commit: string, tree: string, startWtree: string): boolean => {
+    const hasC = (v: string) => Boolean(opts.dispatchedCommits?.has(chanPrefix + v) || (chanPrefix === 'stable:' && opts.dispatchedCommits?.has(v)));
+    const hasT = (v: string) => Boolean(v && (opts.dispatchedTrees?.has(chanPrefix + v) || (chanPrefix === 'stable:' && opts.dispatchedTrees?.has(v))));
+    return hasC(commit) || hasC(commit.slice(0, 7)) || hasT(tree) || hasT(startWtree);
+  };
+  const legacyReviewCandidates: Array<{ idx: number; row: Record<string, any>; key: string; commit: string; commitTree: string; tree: string; startWtree: string; endWtree: string; rowPass?: number; incompleteOrStopped: boolean; movedCommit: boolean }> = [];
+  const voiceRows: ParsedVoiceRow[] = [];
+  const rawLines = text.split('\n');
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const line = rawLines[lineIdx]!;
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship') continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.event === 'start') continue;
+    const isShipVia = r.via === 'ship';
+    const rawStatus0 = typeof r.status === 'string' ? r.status.trim().toLowerCase() : '';
+    const hasBindingObj = Boolean(r.review_binding && typeof r.review_binding === 'object' && !Array.isArray(r.review_binding));
+    const isLegacyNullVia = !isShipVia && r.skill === 'review' && r.completed !== false
+      && (r.via === null || (r.via === undefined && (!hasBindingObj || typeof r.findings === 'number')))
+      && (r.completed === true || (typeof r.findings === 'number' && Number.isInteger(r.findings) && r.findings >= 0) || ['clean', 'passed', 'issues_found'].includes(rawStatus0));
+    if (!isShipVia && !isLegacyNullVia) continue;
     const commit = rowCommitKey(r);
     if (!commit) continue;
+    const commitTree = typeof r.tree === 'string' && SHA40_RE.test(r.tree) ? r.tree.toLowerCase() : '';
     const tree = rowTreeKey(r);
+    const startWtree = typeof r.review_binding?.start_wtree === 'string' && SHA40_RE.test(r.review_binding.start_wtree)
+      ? r.review_binding.start_wtree.toLowerCase() : '';
+    const endWtree = typeof r.review_binding?.end_wtree === 'string' && SHA40_RE.test(r.review_binding.end_wtree)
+      ? r.review_binding.end_wtree.toLowerCase() : '';
+    const rowPass = typeof r.pass === 'number' && Number.isInteger(r.pass) && r.pass > 0 ? r.pass : undefined;
     if (r.skill === 'review') {
-      const startWtree = typeof r.review_binding?.start_wtree === 'string' && SHA40_RE.test(r.review_binding.start_wtree)
-        ? r.review_binding.start_wtree.toLowerCase() : '';
       const bindingState = typeof r.review_binding?.state === 'string' ? r.review_binding.state.trim().toLowerCase() : '';
-      const changedTree = !!startWtree && (bindingState === 'changed' || (!!tree && startWtree !== tree));
-      if (changedTree) {
-        coveredTrees.add(startWtree);
-      } else {
-        coveredCommits.add(commit);
-        coveredCommits.add(commit.slice(0, 7));
-        if (tree) coveredTrees.add(tree);
+      const movedCommit = bindingState === 'changed' && !!startWtree && !!commitTree && startWtree !== commitTree;
+      const incompleteOrStopped = rawStatus0 === 'stopped' || r.completed === false;
+      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, isLabOriginatedRecord(r), typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
+      const rowChanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      if (!isShipVia) {
+        const matchesDispatched = matchesDispatchedSet(rowChanPrefix, commit, tree, startWtree);
+        if (matchesDispatched || r.via === null || (!hasDispatchedFor(rowChanPrefix) && typeof r.findings === 'number' && r.findings > 0)) {
+          legacyReviewCandidates.push({ idx: lineIdx, row: r, key, commit, commitTree, tree, startWtree, endWtree, rowPass, incompleteOrStopped, movedCommit });
+        }
+        continue;
       }
-      const key = JSON.stringify([r.pass ?? null, commit, startWtree, (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? findingId(f) : '')).sort()]);
-      if (deduped.has(key)) deduped.delete(key);
-      deduped.set(key, r);
+      const chanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      shipReviewCommits.add(chanPrefix + commit);
+      shipReviewCommits.add(chanPrefix + commit.slice(0, 7));
+      if (commitTree || tree) shipReviewTrees.add(chanPrefix + (commitTree || tree));
+      if (startWtree) shipReviewTrees.add(chanPrefix + startWtree);
+      if (deduped.has(key)) {
+        deduped.delete(key);
+        coveringReviews.delete(key);
+      }
+      deduped.set(key, { idx: lineIdx, row: r });
+      if (!incompleteOrStopped && !movedCommit) {
+        coveringReviews.set(key, { key, commit, commitShort: commit.slice(0, 7), tree: commitTree || tree, startWtree, endWtree, pass: rowPass, movedCommit });
+      }
     } else if (r.skill === 'codex-review') {
-      voiceRows.push({ row: r, commit, tree });
-    } else if (
-      (r.skill === 'adversarial-review' || r.skill === 'edge-case-audit')
-      && (opts.dispatchedCommits?.has(commit) || opts.dispatchedCommits?.has(commit.slice(0, 7)) || (!!tree && !!opts.dispatchedTrees?.has(tree)))
-    ) {
-      voiceRows.push({ row: r, commit, tree });
+      voiceRows.push({ row: r, commit, tree, startWtree, endWtree, pass: rowPass, standaloneEligible: true });
+    } else if (r.skill === 'adversarial-review' || r.skill === 'edge-case-audit') {
+      const voiceChanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      const dispatched = matchesDispatchedSet(voiceChanPrefix, commit, tree, startWtree);
+      voiceRows.push({
+        row: r, commit, tree, startWtree, endWtree, pass: rowPass,
+        standaloneEligible: dispatched || hasExecutedShipVoiceProvenance(r),
+      });
     }
   }
-  // Standalone Step 11 voice-only rounds (no Step 9 skill=review row on the same commit/tree) count once per commit/tree without fabricating skill=review.
+  for (const cand of legacyReviewCandidates) {
+    const chanPrefix = isLabOriginatedRecord(cand.row) ? 'lab:' : 'stable:';
+    if (shipReviewCommits.has(chanPrefix + cand.commit) || shipReviewCommits.has(chanPrefix + cand.commit.slice(0, 7)) || (cand.tree && shipReviewTrees.has(chanPrefix + cand.tree)) || (cand.startWtree && shipReviewTrees.has(chanPrefix + cand.startWtree))) continue;
+    if (deduped.has(cand.key)) { deduped.delete(cand.key); coveringReviews.delete(cand.key); }
+    deduped.set(cand.key, { idx: cand.idx, row: cand.row });
+    if (!cand.incompleteOrStopped && !cand.movedCommit) {
+      coveringReviews.set(cand.key, { key: cand.key, commit: cand.commit, commitShort: cand.commit.slice(0, 7), tree: cand.commitTree || cand.tree, startWtree: cand.startWtree, endWtree: cand.endWtree, pass: cand.rowPass, movedCommit: cand.movedCommit });
+    }
+  }
+  // Sibling Step 11 voice rows on a commit/tree/pass already covered by skill=review merge their real open blockers
+  // into that round instead of adding a synthetic second round; standalone executed Step 11 rounds count once per commit/tree.
+  const coveringList = [...coveringReviews.values()];
+  const mergedVoiceBlockers = new Map<string, Set<string>>();
+  const mergedVoiceAnonBlocking = new Set<string>();
   const voiceGroups = new Map<string, Record<string, any>[]>();
-  for (const { row, commit, tree } of voiceRows) {
-    if (coveredCommits.has(commit) || coveredCommits.has(commit.slice(0, 7)) || (tree && coveredTrees.has(tree))) continue;
-    const gKey = tree || commit.slice(0, 12);
+  for (const v of voiceRows) {
+    const sameChan = (c: CoveringReviewEntry) => isLabOriginatedRecord(deduped.get(c.key)?.row) === isLabOriginatedRecord(v.row);
+    const cov = (v.pass !== undefined
+      ? coveringList.findLast(c => c.pass === v.pass && sameChan(c) && reviewCoversVoice(c, v))
+      : undefined)
+      ?? coveringList.findLast(c => sameChan(c) && reviewCoversVoice(c, v));
+    if (cov) {
+      const rawCov = deduped.get(cov.key)?.row;
+      const covEff = rawCov ? resolveRowFindingsIfDerived(rawCov, findingsCtx).row : undefined;
+      const closedInReview = new Set<string>();
+      for (const f of Array.isArray(covEff?.findings) ? covEff.findings : []) {
+        if (!f || typeof f !== 'object') continue;
+        if (!isFindingOpenLocal(f, outsideDiff)) {
+          const fid = findingId(f);
+          if (fid) closedInReview.add(fid);
+        }
+      }
+      const vEff = resolveRowFindingsIfDerived(v.row, findingsCtx);
+      const openVoice = rowOpenBlockers(vEff.row, outsideDiff).filter(b => !closedInReview.has(b));
+      if (openVoice.length) {
+        const set = mergedVoiceBlockers.get(cov.key) ?? new Set<string>();
+        for (const b of openVoice) set.add(b);
+        mergedVoiceBlockers.set(cov.key, set);
+      }
+      if (vEff.failed || rowHasAnonymousOpenBlocker(vEff.row, outsideDiff)) mergedVoiceAnonBlocking.add(cov.key);
+      continue;
+    }
+    if (!v.standaloneEligible) continue;
+    const baseKey = `${isLabOriginatedRecord(v.row) ? 'lab' : 'stable'}:${v.tree || v.commit.slice(0, 12)}`;
+    let gKey = baseKey;
+    const existingGroup = voiceGroups.get(baseKey);
+    if (existingGroup && v.pass !== undefined) {
+      const existingPass = existingGroup.find(r => typeof r.pass === 'number' && Number.isInteger(r.pass) && r.pass > 0)?.pass as number | undefined;
+      if (existingPass !== undefined && existingPass !== v.pass) gKey = `${baseKey}#p${v.pass}`;
+    }
     const list = voiceGroups.get(gKey) ?? [];
-    list.push(row);
+    list.push(v.row);
     voiceGroups.set(gKey, list);
   }
-  const out = [...deduped.values()];
+  const out: Record<string, any>[] = [];
+  for (const [key, { row: revRow }] of [...deduped.entries()].sort((a, b) => a[1].idx - b[1].idx)) {
+    const extra = mergedVoiceBlockers.get(key);
+    const hasAnon = mergedVoiceAnonBlocking.has(key);
+    out.push(extra?.size || hasAnon
+      ? { ...revRow, ...(extra?.size ? { _voice_blocking_open: [...extra] } : {}), ...(hasAnon ? { _voice_unlocated_blocking: true } : {}) }
+      : revRow);
+  }
   for (const group of voiceGroups.values()) {
     const latest = group.at(-1)!;
     const findingsById = new Map<string, Record<string, any>>();
+    let anonIdx = 0;
     let anyIssues = false;
+    let anyFailed = false;
     let allClean = true;
-    for (const r of group) {
-      const open = rowOpenBlockers(r);
-      const cls = classifyReviewLogRowStatus(r, open);
+    for (const rawR of group) {
+      const eff = resolveRowFindingsIfDerived(rawR, findingsCtx);
+      const r = eff.row;
+      if (eff.failed) { anyFailed = true; anyIssues = true; allClean = false; }
+      const open = rowOpenBlockers(r, outsideDiff);
+      const cls = eff.failed ? 'issues_found' : classifyReviewLogRowStatus(r, open, outsideDiff);
       if (cls === 'issues_found') anyIssues = true;
       if (cls !== 'clean') allClean = false;
       for (const f of Array.isArray(r.findings) ? r.findings : []) {
-        if (f && typeof f === 'object') findingsById.set(findingId(f), f);
+        if (f && typeof f === 'object') {
+          const id = findingId(f);
+          findingsById.set(id || `__anon:${anonIdx++}`, f);
+        }
       }
     }
+    const { findings_file: _ff, findings_sha256: _fs, status_source: _ss, ...restLatest } = latest;
     out.push({
-      ...latest,
+      ...restLatest,
       findings: [...findingsById.values()],
+      ...(anyFailed ? { _voice_unlocated_blocking: true } : {}),
       status: anyIssues ? 'issues_found' : allClean ? 'clean' : 'stopped',
       completed: allClean ? true : latest.completed,
       converged: allClean ? true : latest.converged,
@@ -226,6 +673,7 @@ export function hasVoiceRowAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   afterMs?: number,
+  env: Env = process.env,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
@@ -234,7 +682,7 @@ export function hasVoiceRowAt(
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     if (afterMs !== undefined && Number.isFinite(afterMs)) {
       const rowMs = Date.parse(String(r.timestamp ?? r.review_binding?.started_at ?? ''));
       if (Number.isFinite(rowMs) && rowMs < afterMs) continue;
@@ -251,24 +699,55 @@ export function readVoiceOpenBlockersAt(
   reviewLogPath: string,
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
+  findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
 ): string[] {
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
   try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return []; }
+  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
   const out = new Set<string>();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
     const rowTree = typeof r.tree === 'string' && SHA40_RE.test(r.tree) ? r.tree.toLowerCase() : tree;
     if (head !== rev.head || rowTree !== rev.tree) continue;
-    for (const b of rowOpenBlockers(r)) out.add(b);
+    const eff = resolveRowFindingsIfDerived(r, findingsCtx);
+    for (const b of rowOpenBlockers(eff.row, outsideDiff)) out.add(b);
   }
   return [...out];
+}
+
+export function hasUnlocatedVoiceBlockerAt(
+  reviewLogPath: string,
+  rev: { head: string; tree: string },
+  resolveCommitFn: (commit: string) => { head: string; tree: string },
+  findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
+): boolean {
+  if (!fs.existsSync(reviewLogPath)) return false;
+  let text = '';
+  try { text = fs.readFileSync(reviewLogPath, 'utf8'); } catch { return false; }
+  const outsideDiff = makeLazyOutsideDiff(findingsCtx?.cwd, findingsCtx?.base, env);
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let r: Record<string, any>;
+    try { r = JSON.parse(line); } catch { continue; }
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
+    const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
+    if (!rawCommit) continue;
+    const { head, tree } = resolveCommitFn(rawCommit);
+    const rowTree = typeof r.tree === 'string' && SHA40_RE.test(r.tree) ? r.tree.toLowerCase() : tree;
+    if (head !== rev.head || rowTree !== rev.tree) continue;
+    const eff = resolveRowFindingsIfDerived(r, findingsCtx);
+    if (eff.failed || rowHasAnonymousOpenBlocker(eff.row, outsideDiff)) return true;
+  }
+  return false;
 }
 
 export function readManifestMeta(manifestFile?: string): ManifestStartMeta | null {
@@ -293,12 +772,14 @@ export interface ManifestReaderMeta {
   role?: string;
   stage?: string;
   state?: string;
+  prompt_file?: string;
   quarantined?: unknown;
   superseded_by?: string;
 }
 
 export interface ManifestStartMeta {
-  round_id?: string; bound_head?: string; bound_tree?: string;
+  round_id?: string; bound_head?: string; bound_tree?: string; read_only?: boolean; retired_zero_readers?: boolean;
+  convergence_mode?: boolean; convergence_round?: number; convergence_r4_approval?: string;
   out?: string; pass?: string; next?: string; ledger?: string; diff_base?: string;
   voices_only?: boolean; log_starts?: Record<string, unknown>;
   plan_lines?: string[];
@@ -306,12 +787,20 @@ export interface ManifestStartMeta {
   sweeps?: Record<string, { start?: unknown; end?: unknown; history?: unknown[] }>;
 }
 
-/** Extract the pass number from pass IDs like "p1", "p2r", "p2-cur", or "<run>-p1". */
+/** Normalize non-canonical pass IDs like "1", "pass-1", "pass_2", "pass1", or "run-pass-1" to canonical "p<N>". */
+export function normalizePassId(passId: string): string {
+  const norm = passId.trim().toLowerCase();
+  if (/^[1-9]\d*$/.test(norm)) return `p${norm}`;
+  return norm.replace(/(^|[-_])pass[-_]?([1-9]\d*)(?=$|[-_])/g, '$1p$2');
+}
+
+/** Extract the pass number from pass IDs like "1", "p1", "pass-1", "pass_2", "p2r", "p2-cur", or "<run>-p1". */
 export function extractPassNumber(passId: string | undefined): number | null {
   if (!passId) return null;
   const norm = passId.trim().toLowerCase();
+  if (/^[1-9]\d*$/.test(norm)) return Number(norm);
   let last: number | null = null;
-  const re = /(?:^|-)p([1-9]\d*)r?(?=$|-)/g;
+  const re = /(?:^|[-_])(?:p|pass[-_]?)([1-9]\d*)r?(?=$|[-_])/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(norm)) !== null) last = Number(m[1]);
   return last;
@@ -347,6 +836,13 @@ export function isGateClassManifest(meta: ManifestStartMeta | null | undefined):
   return Boolean(meta && Array.isArray(meta.plan_lines) && meta.plan_lines.some(l => l.startsWith('REVIEW_CLASS: gate ')));
 }
 
+/** True ONLY when a manifest is a genuine non-round targeted pass (next='targeted', non-voices_only, every reader is role='targeted' in stage='voices' with no custom prompt_file). */
+export function isGenuineTargetedManifest(meta: ManifestStartMeta | null | undefined): boolean {
+  if (!meta || meta.next !== 'targeted' || meta.voices_only) return false;
+  if (!Array.isArray(meta.readers) || meta.readers.length === 0) return false;
+  return meta.readers.every(r => r.role === 'targeted' && r.stage === 'voices' && !r.prompt_file);
+}
+
 /** True only for a historical false self-deadlock cap-refusal written before Step 11 could continue on a clean Step 9 manifest. */
 export function isSelfDeadlockCapRefusal(
   stop: { source: string; head: string; tree: string; reason: string; unresolved_blockers: readonly string[] },
@@ -356,7 +852,45 @@ export function isSelfDeadlockCapRefusal(
     && stop.head === rev.head
     && stop.tree === rev.tree
     && stop.unresolved_blockers.length === 0
-    && /^manifest .+ already finalized round .+ is at the \d+-round cap \(\d+\/\d+\)$/.test(stop.reason);
+    && (
+      /^manifest .+ already finalized round .+ is at the \d+-round cap \(\d+\/\d+\)$/.test(stop.reason)
+      || /^PR_ROUND_CAP:/.test(stop.reason)
+    );
+}
+
+/**
+ * True when a historical zero-blocker cap-refusal stop at (head, tree) is stale/superseded:
+ * reconciled rounds are below cap, or a valid non-voice dispatch round was subsequently started
+ * at the same (head, tree) with started_at > stop.at (for read-only verification passes, only
+ * once completed). Never supersedes stops with blockers.
+ */
+export function isSupersededCapRefusal(
+  stop: { source: string; head: string; tree: string; at: string; unresolved_blockers: readonly string[]; reason?: string; reversible_opt_out?: true; transient_refusal?: true },
+  rev: { head: string; tree: string },
+  state: {
+    rounds: number;
+    cap: number;
+    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string; tool_channel?: 'stable' | 'lab' }[];
+  },
+  env: Env = process.env,
+): boolean {
+  if (stop.source !== 'cap-refusal') return false;
+  if (isPermanentConvergenceStop(stop)) return false;
+  const isReversibleOrAttempt = isTransientOrReversibleStop(stop) || isAttemptScopedStopReason(stop.reason);
+  if (!isReversibleOrAttempt && stop.unresolved_blockers.some(b => b && b !== '?::')) return false;
+  if (stop.head !== rev.head || stop.tree !== rev.tree) return false;
+  if (state.rounds < state.cap) return true;
+  const stopMs = Date.parse(stop.at);
+  if (!Number.isFinite(stopMs)) return false;
+  return state.records.some(r => {
+    if (r.source !== 'dispatch' || r.voices_only) return false;
+    if (!isAuthoritativeForChannel(r, env)) return false;
+    if (r.head !== rev.head || r.tree !== rev.tree) return false;
+    const mustBeCompleted = Boolean(r.read_only) || isReversibleOrAttempt;
+    if (mustBeCompleted && (!r.completed_at || (r.status !== 'clean' && r.status !== 'issues_found'))) return false;
+    const startMs = Date.parse(mustBeCompleted ? (r.completed_at ?? r.started_at) : r.started_at);
+    return Number.isFinite(startMs) && startMs > stopMs;
+  });
 }
 
 /** True only when an incomplete/failed round may be retried without counting: exact same revision and retry budget left. */
@@ -422,12 +956,14 @@ export function readUnconsumedStarts(
   try { files = fs.readdirSync(startsDir).sort(); } catch { return []; }
   const out: UnconsumedReviewStart[] = [];
   for (const name of files) {
-    if (!name.endsWith('.json')) continue;
-    const token = name.slice(0, -5);
-    if (!START_UUID.test(token) || boundTokens.has(token)) continue;
+    const suffix = name.endsWith('.aborting.json') ? '.aborting.json' : name.endsWith('.json') ? '.json' : '';
+    if (!suffix) continue;
+    const token = name.slice(0, -suffix.length);
+    if (!START_UUID.test(token) || (suffix === '.json' && boundTokens.has(token))) continue;
     const full = path.join(startsDir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as Record<string, unknown>;
+      if (!isAuthoritativeForChannel(parsed, env)) continue;
       const skill = typeof parsed.skill === 'string' ? parsed.skill : '';
       const branch = typeof parsed.branch === 'string' ? parsed.branch : '';
       const repo = typeof parsed.repo === 'string' && parsed.repo ? parsed.repo : undefined;
@@ -472,7 +1008,7 @@ export function isInFlightPass1Start(
   if ((opts.pass ?? 0) !== 0 || (opts.last && opts.last !== 'none')) return false;
   if (unconsumedStarts.length !== 1) return false;
   const s = unconsumedStarts[0]!;
-  return s.skill === 'review' && s.wtree === currentWtree;
+  return s.skill === 'review' && s.wtree === currentWtree && !s.file.endsWith('.aborting.json');
 }
 
 export function matchesOriginalInterruptedManifest(
@@ -482,10 +1018,10 @@ export function matchesOriginalInterruptedManifest(
   rounds: number,
   cap: number,
   unconsumedStarts: readonly UnconsumedReviewStart[],
-  opts: { admittedVoiceOut?: string } = {},
+  opts: { admittedVoiceOut?: string; convergenceAllowed?: boolean; admittedInProgress?: boolean } = {},
 ): boolean {
   const admittedVoice = Boolean(meta.voices_only && opts.admittedVoiceOut && meta.out && matchesAdmittedOut(meta.out, opts.admittedVoiceOut));
-  if (unconsumedStarts.length === 0 || (admittedVoice ? rounds > cap : rounds >= cap)) return false;
+  if (unconsumedStarts.length === 0 || (!opts.convergenceAllowed && ((admittedVoice || opts.admittedInProgress) ? rounds > cap : rounds >= cap))) return false;
   if (!meta.out || canonicalPath(meta.out) !== canonicalPath(path.dirname(manifestPath))) return false;
   if (!meta.diff_base) return false;
   const commitOk = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${meta.diff_base}^{commit}`], { cwd, encoding: 'utf8', timeout: 15_000 }).status === 0;
@@ -505,7 +1041,7 @@ export function matchesOriginalInterruptedManifest(
       .filter((v): v is string => typeof v === 'string' && START_UUID.test(v.trim()))
       .map(v => v.trim()),
   );
-  return unconsumedStarts.every(s => manifestTokens.has(s.token));
+  return unconsumedStarts.every(s => !s.file.endsWith('.aborting.json') && manifestTokens.has(s.token));
 }
 
 export interface EvidenceFormatInput {
@@ -594,27 +1130,212 @@ export function formatAmbiguousStartLines(params: {
   ];
 }
 
+const RECEIPT_BLOCK_RE = /```gstack-ship-receipt[ \t]*\r?\n([\s\S]*?)\r?\n```/;
+const RECEIPT_RUNS_BLOCK_RE = /```gstack-receipt-runs[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$)/g;
+const LEGACY_TOP_RECEIPT_RE = /^(\s*```gstack-ship-receipt[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$))(?:\s*```gstack-receipt-runs[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$))?/;
+
+export function combineHostedPrBodies(bodies: readonly string[]): string {
+  const nonEmpty = bodies.filter(b => typeof b === 'string' && b.trim().length > 0);
+  if (nonEmpty.length === 0) return '';
+  const primary = nonEmpty[0]!;
+  if (nonEmpty.length === 1) return primary;
+
+  const seen = new Set<string>();
+  const mergedRuns: ReceiptRun[] = [];
+  const pushRun = (run: ReceiptRun): void => {
+    const key = JSON.stringify(run);
+    if (seen.has(key)) return;
+    seen.add(key);
+    mergedRuns.push(run);
+  };
+  for (const r of receiptRuns(primary)) pushRun(r);
+  const primaryEx = extractReceipt(primary);
+  if (primaryEx.found && primaryEx.receipt) seen.add(JSON.stringify(receiptRun(primaryEx.receipt)));
+  const primaryCount = mergedRuns.length;
+  for (const body of nonEmpty.slice(1)) {
+    for (const r of receiptRuns(body)) pushRun(r);
+    const ex = extractReceipt(body);
+    if (ex.found && ex.receipt) pushRun(receiptRun(ex.receipt));
+  }
+  if (mergedRuns.length === primaryCount) return primary;
+
+  const runsBlock = '```gstack-receipt-runs\n' + mergedRuns.map(r => JSON.stringify(r)).join('\n') + '\n```';
+  const { notes } = splitAgentNotes(primary);
+  if (notes !== null && (RECEIPT_BLOCK_RE.test(notes) || !LEGACY_TOP_RECEIPT_RE.test(primary))) {
+    const strippedNotes = notes.replace(RECEIPT_RUNS_BLOCK_RE, '').trim();
+    const nextNotes = strippedNotes ? `${strippedNotes}\n\n${runsBlock}` : runsBlock;
+    return withAgentNotes(primary, nextNotes);
+  }
+  const legacyTop = LEGACY_TOP_RECEIPT_RE.exec(primary);
+  if (legacyTop) {
+    const rest = primary.slice(legacyTop[0].length);
+    return `${legacyTop[1]!.replace(/\s+$/, '')}\n\n${runsBlock}\n${rest ? `\n${rest.replace(/^\s+/, '')}` : ''}`;
+  }
+  const stripped = primary.replace(RECEIPT_RUNS_BLOCK_RE, '').trimEnd();
+  const fallbackRuns = primaryEx.found && primaryEx.receipt ? [receiptRun(primaryEx.receipt), ...mergedRuns] : mergedRuns;
+  const fallbackBlock = '```gstack-receipt-runs\n' + fallbackRuns.map(r => JSON.stringify(r)).join('\n') + '\n```';
+  return withAgentNotes(stripped, fallbackBlock);
+}
+
+export interface DiscoveredHostedPrHistory {
+  priorRounds: number;
+  priorFull: number;
+  unmatchedRounds: number;
+  unmatchedFull: number;
+  authoritative?: boolean;
+  selfStubDeducted?: boolean;
+  prNumber: number | null;
+  prBody?: string;
+  hasStopLock: boolean;
+  hasHardStopLock?: boolean;
+  hostedError?: string;
+}
+
 export function discoverOpenPrHistory(
   cwd: string,
   base: string,
   env: Env = process.env,
-): { priorRounds: number; priorFull: number } | null {
+  opts: {
+    activeRun?: string;
+    passedInRun?: number;
+    localRecords?: readonly { run?: string; head: string; tree?: string; round_kind?: 'full' | 'scoped' }[];
+    localStops?: readonly LocalStopMatchLike[];
+  } = {},
+): DiscoveredHostedPrHistory | null {
   const gitEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
   const origin = spawnSync('git', ['config', '--get', 'remote.origin.url'], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv });
   const url = String(origin.stdout ?? '').trim();
   if (origin.status !== 0 || !url || !parseRemoteUrl(url).hosted) return null;
+  if (detectGitHost(cwd).host !== 'github') return null;
   const br = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv });
   const branch = String(br.stdout ?? '').trim();
-  if (br.status !== 0 || !branch || branch === 'HEAD' || branch === base) return null;
-  const pr = ghSpawnSync(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--jq', '.[0].number // empty'], { cwd, encoding: 'utf8', timeout: 15_000, env: gitEnv });
-  const prNum = String(pr.stdout ?? '').trim();
-  if (pr.status !== 0 || !/^\d+$/.test(prNum)) return null;
-  const hist = runScriptSync(path.join(BIN_DIR, 'gstack-ship-receipt'), ['history', '--pr', prNum, '--base', base], { cwd, encoding: 'utf8', timeout: 30_000, env: gitEnv });
-  if (hist.status !== 0) return null;
-  const flagsLine = String(hist.stdout ?? '').split('\n').find(l => l.startsWith('PR_REVIEW_FLAGS: '));
-  if (!flagsLine) return null;
-  const parsed = parsePlanHistoryArgs(flagsLine.slice('PR_REVIEW_FLAGS: '.length).trim().split(/\s+/));
-  return parsed.priorRounds > 0 || parsed.priorFull > 0 ? { priorRounds: parsed.priorRounds, priorFull: parsed.priorFull } : null;
+  const rawBase = base.trim();
+  const hadOrigin = rawBase.startsWith('origin/');
+  const bareBase = hadOrigin ? rawBase.slice('origin/'.length) : rawBase;
+  if (br.status !== 0 || !branch || branch === 'HEAD' || branch === bareBase) return null;
+  if (isOfflineEnv(env)) {
+    return {
+      priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0,
+      prNumber: null, hasStopLock: false, hostedError: 'GSTACK_OFFLINE is set',
+    };
+  }
+
+  const pr = ghSpawnSync(
+    ['pr', 'list', '--head', branch, '--state', 'all', '--limit', '20', '--json', 'number,state,body,isCrossRepository'],
+    { cwd, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: gitEnv },
+  );
+  if (pr.status !== 0) {
+    const errText = String(pr.stderr ?? '').trim() || `gh pr list exited ${pr.status}`;
+    return {
+      priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0,
+      prNumber: null, hasStopLock: false, hostedError: errText,
+    };
+  }
+  const rawOut = String(pr.stdout ?? '').trim();
+  if (!rawOut) return null;
+
+  interface PrEntry { number: number; state: string; body?: string }
+  const entries: PrEntry[] = [];
+  if (rawOut.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(rawOut) as unknown;
+      if (!Array.isArray(parsed)) {
+        return { priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0, prNumber: null, hasStopLock: false, hostedError: 'malformed gh pr list JSON' };
+      }
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const num = typeof rec.number === 'number' && Number.isInteger(rec.number) && rec.number > 0 ? rec.number : null;
+        if (num === null) continue;
+        if (rec.isCrossRepository === true) continue;
+        const st = typeof rec.state === 'string' ? rec.state.trim().toUpperCase() : 'OPEN';
+        if (st === 'MERGED') continue;
+        const b = typeof rec.body === 'string' ? rec.body : undefined;
+        entries.push({ number: num, state: st, body: b });
+      }
+    } catch {
+      return { priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0, prNumber: null, hasStopLock: false, hostedError: 'unparseable gh pr list JSON' };
+    }
+  } else {
+    // Compatibility fallback for stubbed gh pr list returning bare PR number(s); fail closed on unexpected non-JSON output
+    for (const line of rawOut.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
+      if (/^\d+$/.test(line)) entries.push({ number: Number(line), state: 'OPEN' });
+      else return { priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0, prNumber: null, hasStopLock: false, hostedError: 'unexpected non-JSON gh pr list output' };
+    }
+  }
+  if (entries.length === 0) return null;
+
+  // Prefer OPEN PRs over CLOSED/MERGED, highest PR number first within each bucket
+  entries.sort((a, b) => {
+    const aOpen = a.state === 'OPEN' ? 0 : 1;
+    const bOpen = b.state === 'OPEN' ? 0 : 1;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    return b.number - a.number;
+  });
+
+  const baseRef = bareBase && spawnSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/remotes/origin/${bareBase}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0
+    ? `refs/remotes/origin/${bareBase}`
+    : (!hadOrigin && bareBase && spawnSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `refs/heads/${bareBase}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0 ? `refs/heads/${bareBase}` : null);
+  const isHistoricalClosedBody = (body: string): boolean => {
+    if (!baseRef) return false;
+    const heads: string[] = [];
+    for (const r of receiptRuns(body)) if (typeof r.head === 'string' && /^[0-9a-f]{40,64}$/i.test(r.head)) heads.push(r.head.toLowerCase());
+    const ex = extractReceipt(body);
+    if (ex.found && ex.receipt && typeof ex.receipt.head === 'string' && /^[0-9a-f]{40,64}$/i.test(ex.receipt.head)) heads.push(ex.receipt.head.toLowerCase());
+    if (heads.length === 0) return false;
+    let existingHeads = 0;
+    for (const h of heads) {
+      if (spawnSync('git', ['cat-file', '-e', `${h}^{commit}`], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status !== 0) return false;
+      existingHeads += 1;
+      if (spawnSync('git', ['merge-base', '--is-ancestor', h, baseRef], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status !== 0) return false;
+    }
+    return existingHeads > 0;
+  };
+  const bodies: string[] = [];
+  let primaryPrNum: number | null = null;
+  for (const e of entries) {
+    let bodyText = e.body;
+    if (bodyText === undefined) {
+      const view = ghSpawnSync(['pr', 'view', String(e.number), '--json', 'body'], { cwd, encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: gitEnv });
+      if (view.status !== 0) {
+        return { priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0, prNumber: entries[0]!.number, hasStopLock: false, hostedError: `gh pr view ${e.number} failed` };
+      }
+      try {
+        bodyText = String(JSON.parse(view.stdout ?? '').body ?? '');
+      } catch {
+        return { priorRounds: 0, priorFull: 0, unmatchedRounds: 0, unmatchedFull: 0, prNumber: entries[0]!.number, hasStopLock: false, hostedError: `malformed gh pr view ${e.number} JSON` };
+      }
+    }
+    if (e.state === 'CLOSED' && bodyText.trim() && isHistoricalClosedBody(bodyText)) continue;
+    if (primaryPrNum === null && (e.state === 'OPEN' || bodyText.trim().length > 0)) primaryPrNum = e.number;
+    if (!bodyText.trim()) continue;
+    bodies.push(bodyText);
+  }
+  const combinedBody = combineHostedPrBodies(bodies);
+  const runs = receiptRuns(combinedBody).filter(r => isAuthoritativeForChannel(r, env));
+  const hasStopLock = runs.some(r => isReceiptStopPermanentWithLedger(r, opts.localStops, opts.localRecords));
+  const hasHardStopLock = runs.some(r => r.mark === 'stop' && isHardPermanentStopLock({ source: 'stop', mark: r.mark, reason: r.reason, explicit_human_stop: r.explicit_human_stop, review_loop: r.review_loop }));
+  const isAnc = (a: string, d: string): boolean => {
+    const al = a.toLowerCase(), dl = d.toLowerCase();
+    if (al === dl) return true;
+    if (!/^[0-9a-f]{40,64}$/.test(al) || !/^[0-9a-f]{40,64}$/.test(dl)) return false;
+    return spawnSync('git', ['merge-base', '--is-ancestor', al, dl], { cwd, encoding: 'utf8', timeout: 10_000, env: gitEnv }).status === 0;
+  };
+  const ext = combinedBody ? prExternalPriorRounds(combinedBody, { ...opts, isAncestor: isAnc, env }) : { rounds: 0, full: 0, unmatchedRounds: 0, unmatchedFull: 0, selfStubDeducted: false };
+  const rawCombinedReceipt = combinedBody ? extractReceipt(combinedBody).receipt : undefined;
+  const hasPrHistory = runs.length > 0 || Boolean(rawCombinedReceipt && isAuthoritativeForChannel(rawCombinedReceipt, env));
+  return {
+    priorRounds: ext.rounds,
+    priorFull: ext.full,
+    unmatchedRounds: ext.unmatchedRounds,
+    unmatchedFull: ext.unmatchedFull,
+    authoritative: hasPrHistory,
+    selfStubDeducted: ext.selfStubDeducted,
+    prNumber: primaryPrNum,
+    prBody: combinedBody || undefined,
+    hasStopLock,
+    hasHardStopLock,
+  };
 }
 
 export interface PersistedRoundLike {
@@ -728,8 +1449,9 @@ export function priorLocalRecordsForWrite(
   const excess = Math.max(0, execs.length - Math.max(0, opts.thisReceiptRounds));
   if (excess === 0) return [];
   const otherRun = opts.run ? execs.filter(r => r.run && !sameRun(r.run, opts.run)) : [];
-  const rest = execs.filter(r => !otherRun.includes(r));
-  return [...otherRun, ...rest].slice(0, excess);
+  const unattributed = opts.run ? execs.filter(r => !r.run) : [];
+  const rest = execs.filter(r => !otherRun.includes(r) && !unattributed.includes(r));
+  return [...otherRun, ...unattributed, ...rest].slice(0, excess);
 }
 
 export function resolvePriorMarkNeeds(opts: {
