@@ -1,0 +1,64 @@
+name: CodeQL host integrations
+
+on:
+  pull_request:
+    # Shell installer changes also trigger analysis of the host code they
+    # select. CodeQL's JS/TS extractor does not analyze the shell itself.
+    paths: &host_paths
+      - hosts/**
+      - scripts/host-config*.ts
+      - scripts/discover-skills.ts
+      - scripts/external-skill-names.ts
+      - scripts/gen-skill-docs.ts
+      - scripts/resolvers/types.ts
+      - scripts/resolvers/runtime-root.ts
+      - test/host-*.test.ts
+      - test/helpers/host-renders-prune-fixture.ts
+      - test/helpers/install-fixture.ts
+      - test/codex-home-path-rewrites.test.ts
+      - test/gen-skill-docs*.test.ts
+      - test/routing-probe.test.ts
+      - test/runtime-root-assets.test.ts
+      - test/setup-install-registry.test.ts
+      - test/setup-runtime-root-guard.test.ts
+      - setup
+      - bin/gstack-host-renders.sh
+      - bin/gstack-install-registry.sh
+      - bin/gstack-relink
+      - bin/gstack-team-init
+      - bin/gstack-uninstall
+      - .github/workflows/codeql-hosts.yml
+      - .github/codeql/hosts.yml
+  push:
+    branches: [dev/main, pi-agy-stacgy]
+    paths: *host_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-hosts-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    if: github.repository == 'adamtasteslikegood/gstack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          build-mode: none
+          config-file: ./.github/codeql/hosts.yml
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:javascript-typescript/scope:hosts
