@@ -1,7 +1,9 @@
 name: CodeQL host integrations
 
 on:
+  # dev/main mirrors upstream. Scan integration work, not mirror updates.
   pull_request:
+    branches-ignore: [dev/main]
     # Shell installer changes also trigger analysis of the host code they
     # select. CodeQL's JS/TS extractor does not analyze the shell itself.
     paths: &host_paths
@@ -30,7 +32,7 @@ on:
       - .github/workflows/codeql-hosts.yml
       - .github/codeql/hosts.yml
   push:
-    branches: [dev/main, pi-agy-stacgy]
+    branches: [pi-agy-stacgy]
     paths: *host_paths
   workflow_dispatch:
 
