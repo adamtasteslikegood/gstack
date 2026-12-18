@@ -702,13 +702,14 @@ export const GEMINI_REVIEW_LOCAL_REFS = [
   'TODOS-format.md',
 ] as const;
 
-function rewriteGeminiReviewLocalRefs(content: string): string {
+function rewriteReviewLocalRefs(content: string, hostConfig: HostConfig): string {
+  const root = '/' + hostConfig.globalRoot + '/review/';
   let out = content;
   for (const file of GEMINI_REVIEW_LOCAL_REFS) {
     out = out
-      .replaceAll('~/.gemini/skills/gstack/review/' + file, 'references/' + file)
-      .replaceAll('$HOME/.gemini/skills/gstack/review/' + file, 'references/' + file)
-      .replaceAll('${HOME}/.gemini/skills/gstack/review/' + file, 'references/' + file)
+      .replaceAll('~' + root + file, 'references/' + file)
+      .replaceAll('$HOME' + root + file, 'references/' + file)
+      .replaceAll('${HOME}' + root + file, 'references/' + file)
       .replaceAll('$GSTACK_ROOT/review/' + file, 'references/' + file)
       .replaceAll('`review/' + file + '`', '`references/' + file + '`');
   }
@@ -771,6 +772,35 @@ function buildInstallRootMatcher(normalizedRoot: string): RegExp | null {
   return new RegExp(`(?<![A-Za-z0-9_.~$})\\]\\\\/])${pattern}(?![A-Za-z0-9_@+-]|\\.[A-Za-z0-9_])`, 'g');
 }
 
+// Match standalone commands, not path components, URLs or file extensions.
+let piCommands: Map<string, string> | undefined;
+function rewritePiCommands(content: string): string {
+  if (!piCommands) {
+    piCommands = new Map();
+    for (const { tmpl } of discoverTemplates(ROOT)) {
+      const dir = path.dirname(tmpl);
+      const { name } = extractNameAndDescription(fs.readFileSync(path.join(ROOT, tmpl), 'utf8'));
+      const command = '/skill:' + externalSkillName(dir, name);
+      piCommands.set(name, command);
+      piCommands.set(dir, command);
+      piCommands.set(externalSkillName(dir, name), command);
+    }
+  }
+  const commands = piCommands;
+  // Leave executable examples alone, even when a path looks like a command.
+  return content.split(/(^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$)/gm)
+    .map((part, index) => index % 2 ? part : part
+    .replace('only for the four core', 'only for the three core')
+    .replace('`/qa` and `/gstack-ship`', 'and `/qa`')
+    .replace('invoke `/gstack-ship`', 'explain that shipping is unsupported on Pi')
+    .replace(/(^|[\s`"'(])\/([a-z][a-z0-9-]*)(?![\w/-]|\.\w)/gm,
+      (match, prefix, name) => {
+        if (name === 'ship' || name === 'gstack-ship') return prefix + 'gstack-ship (unsupported on Pi)';
+        const command = commands.get(name);
+        return command ? prefix + command : match;
+      })).join('');
+}
+
 function applyRawHostRewrites(content: string, hostConfig: HostConfig): string {
   let result = content;
   for (const rewrite of hostConfig.pathRewrites) {
@@ -781,7 +811,7 @@ function applyRawHostRewrites(content: string, hostConfig: HostConfig): string {
       result = result.replaceAll(from, to);
     }
   }
-  return result;
+  return hostConfig.name === 'pi' ? rewritePiCommands(result) : result;
 }
 
 function pickMaskAlphabet(content: string, hostConfig: HostConfig): [string, string, string, string] | null {
@@ -1115,8 +1145,9 @@ function processTemplate(tmplPath: string, host: Host, options: RenderOptions): 
   if (host === 'claude') content = rewriteSectionBase(content, options.contentLinkRoot, (!options.operationalLearnings || !options.planMode) ? options.explicitLinkRoot : null);
   if (skillDir === '' || skillDir === '.') content = omitDisabledSkills(content, [...options.disabledSkills, ...excludedSkillDirs(options.modules)]);
   content = insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx);
-  if (host === 'gemini' && skillDir === 'review') {
-    content = rewriteGeminiReviewShellCommands(rewriteGeminiReviewLocalRefs(content));
+  if ((host === 'gemini' || host === 'pi') && skillDir === 'review') {
+    content = rewriteReviewLocalRefs(content, currentHostConfig);
+    if (host === 'gemini') content = rewriteGeminiReviewShellCommands(content);
   }
   content = rewriteInstallRoot(content, currentHostConfig, options.installRoot);
 
@@ -1189,8 +1220,9 @@ function processSectionTemplate(
     content = rewriteSectionBase(content, options.contentLinkRoot, (!options.operationalLearnings || !options.planMode) ? options.explicitLinkRoot : null);
   }
   content = insertRuntimePreludes(rewriteCarvedSectionRefs(content, ctx), ctx);
-  if (host === 'gemini' && skillDir === 'review') {
-    content = rewriteGeminiRuntimeRoot(rewriteGeminiReviewLocalRefs(content));
+  if ((host === 'gemini' || host === 'pi') && skillDir === 'review') {
+    content = rewriteReviewLocalRefs(content, hostConfig);
+    if (host === 'gemini') content = rewriteGeminiRuntimeRoot(content);
   }
   content = rewriteInstallRoot(content, hostConfig, options.installRoot);
 
@@ -1346,18 +1378,18 @@ export async function runGeneration(settings: GenerationOptions = {}): Promise<G
               if (!name.endsWith('.md')) continue;
               const body = fs.readFileSync(path.join(refsDir, name), 'utf-8');
               let renderedRef = applyHostRewrites(body, hostConfig, options.installRoot);
-              if (host === 'gemini') renderedRef = rewriteGeminiReviewLocalRefs(renderedRef);
+              if (host === 'gemini' || host === 'pi') renderedRef = rewriteReviewLocalRefs(renderedRef, hostConfig);
               renderedRef = rewriteInstallRoot(renderedRef, hostConfig, options.installRoot);
               emit(path.join(path.dirname(result.outputPath), 'references', name),
                 GENERATED_HEADER.replace('{{SOURCE}}', `review/references/${name}`) + renderedRef, 'asset', host);
             }
           }
-          if (host === 'gemini') {
+          if (host === 'gemini' || host === 'pi') {
             for (const name of GEMINI_REVIEW_LOCAL_REFS) {
               const srcPath = path.join(ROOT, 'review', name);
               if (!fs.existsSync(srcPath)) continue;
               const body = fs.readFileSync(srcPath, 'utf-8').replace(/\r\n/g, '\n');
-              const renderedRef = rewriteInstallRoot(rewriteGeminiReviewLocalRefs(applyHostRewrites(body, hostConfig, options.installRoot)), hostConfig, options.installRoot);
+              const renderedRef = rewriteInstallRoot(rewriteReviewLocalRefs(applyHostRewrites(body, hostConfig, options.installRoot), hostConfig), hostConfig, options.installRoot);
               emit(path.join(path.dirname(result.outputPath), 'references', name),
                 GENERATED_HEADER.replace('{{SOURCE}}', `review/${name}`) + renderedRef, 'asset', host);
             }

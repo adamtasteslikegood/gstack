@@ -36,7 +36,7 @@ Usage: ./setup [options]
 Options:
   --host <name>     Install for one host. Default: claude. Hosts by tier:
                       full:             claude, codex
-                      experimental:     kiro, factory, opencode, cursor, copilot, agy, gemini, openclaw, hermes
+                      experimental:     kiro, factory, opencode, cursor, copilot, agy, gemini, pi, openclaw, hermes
                       instruction-only: slate, gbrain
                       auto:             every installed agent that setup detects
                     An explicit --host never changes another host's install.
@@ -308,7 +308,7 @@ _setup_unknown_option() {
 }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --host) [ -z "$2" ] && echo "Missing value for --host (expected claude, codex, kiro, factory, opencode, cursor, copilot, agy, gemini, slate, openclaw, hermes, gbrain, or auto)" >&2 && exit 1; HOST="$2"; HOST_FLAG_SET=1; shift 2 ;;
+    --host) [ -z "$2" ] && echo "Missing value for --host (expected claude, codex, kiro, factory, opencode, cursor, copilot, agy, gemini, pi, slate, openclaw, hermes, gbrain, or auto)" >&2 && exit 1; HOST="$2"; HOST_FLAG_SET=1; shift 2 ;;
     --host=*) HOST="${1#--host=}"; HOST_FLAG_SET=1; shift ;;
     --model) [ -z "$2" ] && echo "Missing value for --model" >&2 && exit 1; MODEL_OVERRIDE="$2"; MODEL_OVERRIDE_SET=1; shift 2 ;;
     --model=*) MODEL_OVERRIDE="${1#--model=}"; MODEL_OVERRIDE_SET=1; shift ;;
@@ -365,8 +365,13 @@ done
 
 [ "$HOST" = "antigravity" ] && HOST="agy"  # Antigravity CLI is named after its binary
 [ "$HOST" = "gemini-cli" ] && HOST="gemini"
+# Pi's runtime paths are rendered for the default profile only.
+if [ "$HOST" = "pi" ] && [ -n "${PI_CODING_AGENT_DIR:-}" ] && [ "${PI_CODING_AGENT_DIR%/}" != "$HOME/.pi/agent" ]; then
+  echo "Error: custom PI_CODING_AGENT_DIR is not supported. Use the default ~/.pi/agent profile for setup and Pi." >&2
+  exit 1
+fi
 case "$HOST" in
-  claude|codex|kiro|factory|opencode|cursor|copilot|agy|gemini|openclaw|hermes|auto) ;;
+  claude|codex|kiro|factory|opencode|cursor|copilot|agy|gemini|pi|openclaw|hermes|auto) ;;
   slate)
     [ "$INIT_NOTES_SET" -eq 1 ] && { echo "--init-notes cannot be combined with informational-only --host slate; run ./setup --init-notes <dir> directly — nothing was installed or changed." >&2; exit 1; }
     echo ""
@@ -393,7 +398,7 @@ case "$HOST" in
     echo ""
     exit 0 ;;
   *)
-    echo "Unknown --host value: $HOST — nothing was installed or changed. Expected one of: claude (default), codex, kiro, factory, opencode, cursor, copilot, agy (alias antigravity), gemini (alias gemini-cli), slate, openclaw, hermes, gbrain, or auto. Tiers: ./setup --help" >&2; exit 1 ;;
+    echo "Unknown --host value: $HOST — nothing was installed or changed. Expected one of: claude (default), codex, kiro, factory, opencode, cursor, copilot, agy (alias antigravity), gemini (alias gemini-cli), pi, slate, openclaw, hermes, gbrain, or auto. Tiers: ./setup --help" >&2; exit 1 ;;
 esac
 
 if [ "$INIT_NOTES_SET" -eq 1 ]; then
@@ -1627,6 +1632,8 @@ AGY_SKILLS="$HOME/.gemini/antigravity-cli/skills"
 AGY_GSTACK="$AGY_SKILLS/gstack"
 GEMINI_SKILLS="$HOME/.gemini/skills"
 GEMINI_GSTACK="$GEMINI_SKILLS/gstack"
+PI_SKILLS="$HOME/.pi/agent/skills"
+PI_GSTACK="$PI_SKILLS/gstack"
 
 SKILLS_BASENAME="$(basename "$INSTALL_SKILLS_DIR")"
 SKILLS_PARENT_BASENAME="$(basename "$(dirname "$INSTALL_SKILLS_DIR")")"
@@ -2532,7 +2539,7 @@ _prune_host_skill_entry() {
 if [ "$LOCAL_INSTALL" -eq 1 ]; then
   echo "Warning: --local is deprecated. Use global install + --team instead." >&2
   echo "  See: https://github.com/garrytan/gstack#team-mode" >&2
-  if [ "$HOST" = "codex" ] || [ "$HOST" = "copilot" ] || [ "$HOST" = "gemini" ]; then
+  if [ "$HOST" = "codex" ] || [ "$HOST" = "copilot" ] || [ "$HOST" = "gemini" ] || [ "$HOST" = "pi" ]; then
     echo "Error: --local is only supported for Claude Code (not $HOST)." >&2
     [ "$HOST" = "gemini" ] && echo "  Gemini CLI loads workspace skills (.gemini/skills) only in trusted folders (/trust); ./setup --host gemini installs to ~/.gemini/skills." >&2
     exit 1
@@ -2553,6 +2560,7 @@ INSTALL_CURSOR=0
 INSTALL_COPILOT=0
 INSTALL_AGY=0
 INSTALL_GEMINI=0
+INSTALL_PI=0
 INSTALL_HARNESS=""
 if [ "$HOST" = "auto" ]; then
   command -v claude >/dev/null 2>&1 && INSTALL_CLAUDE=1
@@ -2572,8 +2580,9 @@ if [ "$HOST" = "auto" ]; then
   [ -d "$HOME/.gemini/antigravity-cli" ] && INSTALL_AGY=1
   # ~/.gemini also holds Antigravity's config, so only the binary selects Gemini CLI.
   command -v gemini >/dev/null 2>&1 && INSTALL_GEMINI=1
+  if command -v pi >/dev/null 2>&1 && { [ -z "${PI_CODING_AGENT_DIR:-}" ] || [ "${PI_CODING_AGENT_DIR%/}" = "$HOME/.pi/agent" ]; }; then INSTALL_PI=1; fi
   # If none found, default to claude
-  if [ "$INSTALL_CLAUDE" -eq 0 ] && [ "$INSTALL_CODEX" -eq 0 ] && [ "$INSTALL_KIRO" -eq 0 ] && [ "$INSTALL_FACTORY" -eq 0 ] && [ "$INSTALL_OPENCODE" -eq 0 ] && [ "$INSTALL_CURSOR" -eq 0 ] && [ "$INSTALL_COPILOT" -eq 0 ] && [ "$INSTALL_AGY" -eq 0 ] && [ "$INSTALL_GEMINI" -eq 0 ]; then
+  if [ "$INSTALL_CLAUDE" -eq 0 ] && [ "$INSTALL_CODEX" -eq 0 ] && [ "$INSTALL_KIRO" -eq 0 ] && [ "$INSTALL_FACTORY" -eq 0 ] && [ "$INSTALL_OPENCODE" -eq 0 ] && [ "$INSTALL_CURSOR" -eq 0 ] && [ "$INSTALL_COPILOT" -eq 0 ] && [ "$INSTALL_AGY" -eq 0 ] && [ "$INSTALL_GEMINI" -eq 0 ] && [ "$INSTALL_PI" -eq 0 ]; then
     INSTALL_CLAUDE=1
   fi
 elif [ "$HOST" = "claude" ]; then
@@ -2594,6 +2603,8 @@ elif [ "$HOST" = "agy" ]; then
   INSTALL_AGY=1
 elif [ "$HOST" = "gemini" ]; then
   INSTALL_GEMINI=1
+elif [ "$HOST" = "pi" ]; then
+  INSTALL_PI=1
 elif [ "$HOST" = "openclaw" ] || [ "$HOST" = "hermes" ]; then
   INSTALL_HARNESS="$HOST"
 fi
@@ -2637,8 +2648,8 @@ fi
 # A host that passes --host validation but sets no INSTALL_* flag would
 # silently configure nothing and exit 0 (the #2361 slate failure class).
 # Fail loudly if a future host lands in the accept-list without a dispatch arm.
-if [ "$HOST" != "auto" ] && [ -z "$INSTALL_HARNESS" ] && [ "$INSTALL_CLAUDE" -eq 0 ] && [ "$INSTALL_CODEX" -eq 0 ] && [ "$INSTALL_KIRO" -eq 0 ] && [ "$INSTALL_FACTORY" -eq 0 ] && [ "$INSTALL_OPENCODE" -eq 0 ] && [ "$INSTALL_CURSOR" -eq 0 ] && [ "$INSTALL_COPILOT" -eq 0 ] && [ "$INSTALL_AGY" -eq 0 ] && [ "$INSTALL_GEMINI" -eq 0 ]; then
-  echo "Error: no install arm exists for host '$HOST' — it passed --host validation but sets no INSTALL_* flag, so setup would configure nothing and exit 0. This is a setup bug. Valid install targets: claude, codex, kiro, factory, opencode, cursor, copilot, agy, gemini, openclaw, hermes (informational: slate, gbrain)." >&2
+if [ "$HOST" != "auto" ] && [ -z "$INSTALL_HARNESS" ] && [ "$INSTALL_CLAUDE" -eq 0 ] && [ "$INSTALL_CODEX" -eq 0 ] && [ "$INSTALL_KIRO" -eq 0 ] && [ "$INSTALL_FACTORY" -eq 0 ] && [ "$INSTALL_OPENCODE" -eq 0 ] && [ "$INSTALL_CURSOR" -eq 0 ] && [ "$INSTALL_COPILOT" -eq 0 ] && [ "$INSTALL_AGY" -eq 0 ] && [ "$INSTALL_GEMINI" -eq 0 ] && [ "$INSTALL_PI" -eq 0 ]; then
+  echo "Error: no install arm exists for host '$HOST' — it passed --host validation but sets no INSTALL_* flag, so setup would configure nothing and exit 0. This is a setup bug. Valid install targets: claude, codex, kiro, factory, opencode, cursor, copilot, agy, gemini, pi, openclaw, hermes (informational: slate, gbrain)." >&2
   exit 1
 fi
 
@@ -2667,7 +2678,7 @@ fi
 # writes into its root in place, so it is refused here too.
 for _rr in "$INSTALL_KIRO kiro $KIRO_SKILLS/gstack" "$INSTALL_FACTORY factory $FACTORY_GSTACK" "$INSTALL_OPENCODE opencode $OPENCODE_GSTACK" \
   "$INSTALL_CURSOR cursor $CURSOR_GSTACK" "$INSTALL_COPILOT copilot $COPILOT_GSTACK" "$INSTALL_AGY agy $AGY_GSTACK" \
-  "$INSTALL_GEMINI gemini $GEMINI_GSTACK"; do
+  "$INSTALL_GEMINI gemini $GEMINI_GSTACK" "$INSTALL_PI pi $PI_GSTACK"; do
   [ "${_rr%% *}" -eq 1 ] || continue
   _rr=${_rr#* }
   _runtime_root_refused "${_rr%% *}" "${_rr#* }" && exit 1
@@ -3108,6 +3119,7 @@ if [ "$LAB_MODE" -eq 0 ]; then
   [ "$INSTALL_COPILOT" -eq 1 ] && _RENDER_HOSTS_SELECTED="$_RENDER_HOSTS_SELECTED copilot"
   [ "$INSTALL_AGY" -eq 1 ] && _RENDER_HOSTS_SELECTED="$_RENDER_HOSTS_SELECTED agy"
   [ "$INSTALL_GEMINI" -eq 1 ] && _RENDER_HOSTS_SELECTED="$_RENDER_HOSTS_SELECTED gemini"
+  [ "$INSTALL_PI" -eq 1 ] && _RENDER_HOSTS_SELECTED="$_RENDER_HOSTS_SELECTED pi"
   # shellcheck disable=SC2086 # the host list splits on purpose
   if ! gstack_render_hosts_add "$SOURCE_GSTACK_DIR" $_RENDER_HOSTS_SELECTED; then
     echo "  warning: could not write $(gstack_render_hosts_file "$SOURCE_GSTACK_DIR"); this build renders every host and nothing is pruned" >&2
@@ -3377,6 +3389,16 @@ if [ "$INSTALL_GEMINI" -eq 1 ] && { { [ "$NEEDS_BUILD" -eq 0 ] || [ -n "$_PLAN_M
     cd "$SOURCE_GSTACK_DIR"
     install_runtime_deps
     bun_cmd run gen:skill-docs --host gemini ${_DISABLED_CSV:+"--disabled-skills=$_DISABLED_CSV"} ${_PLAN_MODE_ARG:+"$_PLAN_MODE_ARG"} ${_OP_LEARN_ARG:+"$_OP_LEARN_ARG"}
+  )
+fi
+
+# 1i. Generate .pi-cli/ Pi skill docs
+if [ "$INSTALL_PI" -eq 1 ] && { { [ "$NEEDS_BUILD" -eq 0 ] || [ -n "$_PLAN_MODE_ARG" ]; } || [ -n "$_OP_LEARN_ARG" ]; }; then
+  log "Generating .pi-cli/ skill docs..."
+  (
+    cd "$SOURCE_GSTACK_DIR"
+    install_runtime_deps
+    bun_cmd run gen:skill-docs --host pi ${_DISABLED_CSV:+"--disabled-skills=$_DISABLED_CSV"} ${_PLAN_MODE_ARG:+"$_PLAN_MODE_ARG"} ${_OP_LEARN_ARG:+"$_OP_LEARN_ARG"}
   )
 fi
 
@@ -4176,6 +4198,31 @@ create_agents_sidecar() {
 }
 
 # ─── Helper: staged activation of a host runtime root (G0a) ──────────────────
+# A generated router does not prove ownership of everything below it.
+# Compare against the staged layout without descending through user links.
+_pi_runtime_layout_owned() (
+  set -o pipefail
+  local root="$1" staged="$2" entry next previous current expected
+  [ -d "$root" ] || return 0
+  [ ! -L "$root" ] && [ ! -L "$root/.source-path" ] || return 1
+  previous="$(head -n 1 "$root/.source-path")" || return 1
+  current="$(head -n 1 "$staged/.source-path")" || return 1
+  [ -n "$previous" ] && [ -n "$current" ] || return 1
+  find "$root" -mindepth 1 -print0 | while IFS= read -r -d '' entry; do
+    next="$staged/${entry#"$root"/}"
+    if [ -L "$entry" ] && [ -L "$next" ]; then
+      # The checkout may have moved, including its .pi-cli render tree.
+      expected="$(readlink "$next")" || exit 1
+      if [ "$(readlink "$entry")" = "$previous/${expected#"$current"/}" ]; then continue; fi
+    elif [ ! -L "$entry" ] && [ ! -L "$next" ]; then
+      if [ -d "$entry" ] && [ -d "$next" ]; then continue; fi
+      if [ -f "$entry" ] && [ -f "$next" ]; then continue; fi
+    fi
+    echo "  error: refusing to replace unrecognized Pi runtime entry: $entry" >&2
+    exit 1
+  done
+)
+
 # _activate_runtime_root CREATE_FN SOURCE ROOT — build the runtime root beside
 # the live one ("$ROOT.gstack-new.<pid>") with errexit on, and swap it in only
 # when the build succeeded. A failed refresh leaves the previous runtime root,
@@ -4200,6 +4247,10 @@ _activate_runtime_root() {
     rm -rf "$new"
     echo "  error: could not build the new runtime root for $root (exit $rc); the previous one is unchanged" >&2
     return "$rc"
+  fi
+  if [ "$fn" = create_pi_runtime_root ] && ! _pi_runtime_layout_owned "$root" "$new"; then
+    rm -rf "$new"
+    return 1
   fi
   if ! _preserve_skill_copy_edits "$root"; then
     rm -rf "$new"
@@ -4809,62 +4860,78 @@ link_agy_skill_dirs() {
   fi
 }
 
-# ─── Helper: ~/.gemini/skills/gstack runtime root ──────────────────────────
-# Same shape as the Antigravity root. ~/.gemini/skills is Gemini CLI's user
-# skills directory, shared with the user's own skills: setup writes only gstack
-# entries there. Built through _activate_runtime_root.
+# Gemini CLI and Pi index prefixed skill names and use the same runtime layout.
 create_gemini_runtime_root() {
-  local gstack_dir="$1"
-  local gemini_gstack="$2"
-  local gemini_dir="$gstack_dir/.gemini-cli/skills"
-  local asset f
+  _create_prefixed_runtime_root "$1" "$2" "$1/.gemini-cli/skills"
+}
 
-  mkdir -p "$gemini_gstack" "$gemini_gstack/browse" "$gemini_gstack/gstack-upgrade" "$gemini_gstack/review"
-  if [ -f "$gemini_dir/gstack/SKILL.md" ]; then
-    _copy_skill_md "$gemini_dir/gstack/SKILL.md" "$gemini_gstack/SKILL.md"
+create_pi_runtime_root() {
+  _create_prefixed_runtime_root "$1" "$2" "$1/.pi-cli/skills"
+}
+
+_create_prefixed_runtime_root() {
+  local gstack_dir="$1"
+  local runtime_root="$2"
+  local render_dir="$3"
+  local asset _pf
+
+  mkdir -p "$runtime_root" "$runtime_root/browse" "$runtime_root/gstack-upgrade" "$runtime_root/review"
+  if [ -f "$render_dir/gstack/SKILL.md" ]; then
+    _copy_skill_md "$render_dir/gstack/SKILL.md" "$runtime_root/SKILL.md"
   fi
   for asset in bin lib browse/dist browse/bin; do
     if [ -d "$gstack_dir/$asset" ]; then
-      _link_or_copy "$gstack_dir/$asset" "$gemini_gstack/$asset"
+      _link_or_copy "$gstack_dir/$asset" "$runtime_root/$asset"
     fi
   done
-  _link_runtime_dists "$gstack_dir" "$gemini_gstack"
-  if [ -f "$gemini_dir/gstack-upgrade/SKILL.md" ]; then
-    _copy_skill_md "$gemini_dir/gstack-upgrade/SKILL.md" "$gemini_gstack/gstack-upgrade/SKILL.md"
+  _link_runtime_dists "$gstack_dir" "$runtime_root"
+  if [ -f "$render_dir/gstack-upgrade/SKILL.md" ]; then
+    _copy_skill_md "$render_dir/gstack-upgrade/SKILL.md" "$runtime_root/gstack-upgrade/SKILL.md"
   fi
-  _copy_runtime_skill_refs "$gemini_dir" "$gemini_gstack"
+  _copy_runtime_skill_refs "$render_dir" "$runtime_root"
   if [ -f "$gstack_dir/ETHOS.md" ]; then
-    _link_or_copy "$gstack_dir/ETHOS.md" "$gemini_gstack/ETHOS.md"
+    _link_or_copy "$gstack_dir/ETHOS.md" "$runtime_root/ETHOS.md"
   fi
-  _pf="$gemini_dir/gstack/references/preamble-full.md"; [ -f "$_pf" ] || _pf="$gstack_dir/references/preamble-full.md"
-  if [ -f "$_pf" ]; then mkdir -p "$gemini_gstack/references"; _link_or_copy "$_pf" "$gemini_gstack/references/preamble-full.md"; fi
+  _pf="$render_dir/gstack/references/preamble-full.md"; [ -f "$_pf" ] || _pf="$gstack_dir/references/preamble-full.md"
+  if [ -f "$_pf" ]; then mkdir -p "$runtime_root/references"; _link_or_copy "$_pf" "$runtime_root/references/preamble-full.md"; fi
   if [ -f "$gstack_dir/supabase/config.sh" ]; then
-    mkdir -p "$gemini_gstack/supabase"
-    _link_or_copy "$gstack_dir/supabase/config.sh" "$gemini_gstack/supabase/config.sh"
+    mkdir -p "$runtime_root/supabase"
+    _link_or_copy "$gstack_dir/supabase/config.sh" "$runtime_root/supabase/config.sh"
   fi
 }
 
 # Frontmatter names already equal the gstack-<skill> directories
 # (nameMatchesDirectory), so no name patching. Fails when nothing was linked.
-link_gemini_skill_dirs() {
+link_prefixed_skill_dirs() {
   local gstack_dir="$1"
   local skills_dir="$2"
-  local gemini_dir="$gstack_dir/.gemini-cli/skills"
+  local host="$3" render_dir="$gstack_dir/$4/skills" dest previous
+  local skill_dir skill_name target
   local linked=()
 
-  if [ ! -d "$gemini_dir" ]; then
-    echo "  Generating .gemini-cli/ skill docs..."
-    ( cd "$gstack_dir" && bun_cmd run gen:skill-docs --host gemini ${_DISABLED_CSV:+"--disabled-skills=$_DISABLED_CSV"} ${_PLAN_MODE_ARG:+"$_PLAN_MODE_ARG"} ${_OP_LEARN_ARG:+"$_OP_LEARN_ARG"} )
+  if [ ! -d "$render_dir" ]; then
+    echo "  Generating $4/ skill docs..."
+    ( cd "$gstack_dir" && bun_cmd run gen:skill-docs --host "$host" ${_DISABLED_CSV:+"--disabled-skills=$_DISABLED_CSV"} ${_PLAN_MODE_ARG:+"$_PLAN_MODE_ARG"} ${_OP_LEARN_ARG:+"$_OP_LEARN_ARG"} )
   fi
-  if [ ! -d "$gemini_dir" ]; then
-    echo "  warning: .gemini-cli/skills/ generation failed — run 'bun run gen:skill-docs --host gemini' manually" >&2
+  if [ ! -d "$render_dir" ]; then
+    echo "  warning: $render_dir/ generation failed — run 'bun run gen:skill-docs --host $host' manually" >&2
     return 1
   fi
 
-  for skill_dir in "$gemini_dir"/gstack*/; do
+  for skill_dir in "$render_dir"/gstack*/; do
     if [ -f "$skill_dir/SKILL.md" ]; then
       skill_name="$(basename "$skill_dir")"
       [ "$skill_name" = "gstack" ] && continue
+      target="$skills_dir/$skill_name"
+      if [ -L "$target" ] && ! _gstack_generated_header "$target/SKILL.md"; then
+        dest="$(_gstack_link_target_abs "$target" || true)"
+        previous="$(head -n 1 "$skills_dir/gstack/.source-path" 2>/dev/null || true)"
+        if [ -e "$target" ] || [[ "${dest%/}" != */"$4/skills/$skill_name" ]] ||
+           { ! _gstack_target_is_ours "$dest" "$gstack_dir" && [ "${dest%/}" != "$previous/$4/skills/$skill_name" ]; }; then
+          echo "  left in place (link not gstack-managed): $target" >&2
+          continue
+        fi
+      fi
       case "${_DISABLED_SKILLS:- }" in *" ${skill_name#gstack-} "*) _remove_disabled_host_entry "$skills_dir/$skill_name"; continue ;; esac
       if [ -n "${GSTACK_ENABLED_SKILLS:-}" ] && ! gstack_skill_is_enabled "$skill_name"; then _prune_host_skill_entry "$skills_dir/$skill_name" "$gstack_dir" "$skill_dir/SKILL.md"; continue; fi
       target="$skills_dir/$skill_name"
@@ -5382,13 +5449,33 @@ if [ "$INSTALL_GEMINI" -eq 1 ]; then
     _setup_arm_begin gemini global "$GEMINI_SKILLS"
     mkdir -p "$GEMINI_SKILLS"
     _prune_stale_generated "$SOURCE_GSTACK_DIR" "$SOURCE_GSTACK_DIR/.gemini-cli/skills" "$GEMINI_SKILLS"
-    link_gemini_skill_dirs "$SOURCE_GSTACK_DIR" "$GEMINI_SKILLS"
+    link_prefixed_skill_dirs "$SOURCE_GSTACK_DIR" "$GEMINI_SKILLS" gemini .gemini-cli
     _activate_runtime_root create_gemini_runtime_root "$SOURCE_GSTACK_DIR" "$GEMINI_GSTACK"
     _setup_arm_publish gemini global - "$GEMINI_SKILLS" "$GEMINI_GSTACK" -
     echo "gstack ready (gemini)."
     echo "  browse: $BROWSE_BIN"
     _browser_hint
     echo "  gemini skills: $GEMINI_SKILLS (ask for gstack-<skill>; Gemini CLI activates it with activate_skill)"
+  fi
+fi
+
+# 6h. Install for Pi
+if [ "$INSTALL_PI" -eq 1 ]; then
+  if { [ -e "$PI_GSTACK" ] || [ -L "$PI_GSTACK" ]; } && { [ -L "$PI_GSTACK" ] || ! _gstack_generated_header "$PI_GSTACK/SKILL.md"; }; then
+    echo "  left in place (existing dir not gstack-managed — no generated banner): $PI_GSTACK" >&2
+    _setup_row pi global "$PI_SKILLS" - "$SETUP_VERSION" skipped "left alone: $PI_GSTACK is not gstack-managed (no generated banner)"
+  else
+    _setup_arm_begin pi global "$PI_SKILLS"
+    mkdir -p "$PI_SKILLS"
+    _prune_stale_generated "$SOURCE_GSTACK_DIR" "$SOURCE_GSTACK_DIR/.pi-cli/skills" "$PI_SKILLS"
+    _prune_host_skill_entry "$PI_SKILLS/gstack-ship" "$SOURCE_GSTACK_DIR" "$SOURCE_GSTACK_DIR/.pi-cli/skills/gstack-ship/SKILL.md"
+    link_prefixed_skill_dirs "$SOURCE_GSTACK_DIR" "$PI_SKILLS" pi .pi-cli
+    _activate_runtime_root create_pi_runtime_root "$SOURCE_GSTACK_DIR" "$PI_GSTACK"
+    _setup_arm_publish pi global - "$PI_SKILLS" "$PI_GSTACK" -
+    echo "gstack ready (pi)."
+    echo "  browse: $BROWSE_BIN"
+    _browser_hint
+    echo "  pi skills: $PI_SKILLS (run /reload, then /skill:gstack-review)"
   fi
 fi
 

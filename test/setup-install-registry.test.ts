@@ -391,6 +391,86 @@ describe.skipIf(process.platform === 'win32')('disabled_skills (#1206)', () => {
   }, 120_000);
 });
 
+describe.skipIf(process.platform === 'win32')('Pi personal skills', () => {
+  test('Pi rejects a custom agent directory rather than installing into the wrong profile', () => {
+    const f = makeFixture();
+    const src = makeSource(f, join(f.home, 'gstack'));
+    const r = runSetup(f, join(src, 'setup'), ['--host', 'pi'], { env: { PI_CODING_AGENT_DIR: join(f.home, 'custom') } });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('PI_CODING_AGENT_DIR');
+    expect(existsSync(join(f.home, '.pi'))).toBe(false);
+  });
+
+  test('Pi refuses to replace a mixed runtime root', () => {
+    const f = makeFixture();
+    const src = makeSource(f, join(f.home, 'gstack'));
+    const setup = () => runSetup(f, join(src, 'setup'), ['--host', 'pi']);
+    expect(setup().status).toBe(0);
+    const note = join(f.home, '.pi/agent/skills/gstack/review/README.md');
+    put(note, 'personal');
+    const refresh = setup();
+    expect(refresh.status).not.toBe(0);
+    expect(refresh.stderr).toContain(note);
+    expect(readFileSync(note, 'utf8')).toBe('personal');
+  }, 120_000);
+
+  for (const [host, profile] of [['pi', '.pi/agent'], ['gemini', '.gemini']]) {
+    test(host + ' repairs dangling render links but leaves foreign links alone', () => {
+      const f = makeFixture();
+      const src = makeSource(f, join(f.home, 'gstack'));
+      const skills = join(f.home, profile, 'skills');
+      mkdirSync(skills, { recursive: true });
+      const review = join(skills, 'gstack-review');
+      symlinkSync(join(f.home, 'old/gstack', '.' + host + '-cli/skills/gstack-review'), review);
+      const qa = join(skills, 'gstack-qa');
+      symlinkSync(join(f.home, 'personal/qa'), qa);
+      const r = runSetup(f, join(src, 'setup'), ['--host', host]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(join(review, 'SKILL.md'))).toBe(true);
+      expect(lstatSync(qa).isSymbolicLink()).toBe(true);
+      expect(existsSync(qa)).toBe(false);
+    }, 120_000);
+  }
+
+  test('Pi refresh and uninstall preserve personal skills, links and settings', () => {
+    const f = makeFixture();
+    const src = makeSource(f, join(f.home, 'gstack'));
+    const agent = join(f.home, '.pi/agent');
+    const skills = join(agent, 'skills');
+    put(join(agent, 'settings.json'), '{}\n');
+    put(join(skills, 'gstack-notes/SKILL.md'), '---\nname: gstack-notes\ndescription: my notes\n---\n');
+    put(join(f.home, 'mine/SKILL.md'), '---\nname: gstack-qa\ndescription: mine\n---\n');
+    symlinkSync(join(f.home, 'mine'), join(skills, 'gstack-qa'));
+    const before = tree(agent);
+    for (const args of [['--host', 'pi'], ['--refresh-registered']]) {
+      const r = runSetup(f, join(src, 'setup'), args);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(registryRows(f).map(row => [row[0], row[3]])).toEqual([['pi', skills]]);
+      expect(realpathSync(join(skills, 'gstack-qa'))).toBe(realpathSync(join(f.home, 'mine')));
+      const review = readFileSync(join(skills, 'gstack-review/SKILL.md'), 'utf8');
+      expect(review).toContain('name: gstack-review\n');
+      expect(review).toContain('GSTACK_ROOT=~/.pi/agent/skills/gstack');
+      expect(review).toContain('/skill:gstack-review');
+      const router = readFileSync(join(skills, 'gstack/SKILL.md'), 'utf8');
+      expect(router).toContain('/skill:gstack-land-and-deploy');
+      expect(router).toContain('/skill:gstack-modernize');
+      expect(router).toContain('Shipping is unsupported on Pi');
+      expect(existsSync(join(skills, 'gstack-ship/SKILL.md'))).toBe(false);
+      const dir = join(skills, 'gstack-review');
+      const flows = readFileSync(join(dir, 'references/secondary-flows.md'), 'utf8');
+      for (const ref of ['references/gate-integrity.md', 'sections/plan-completion.md']) {
+        expect(flows).toContain('`' + ref + '`');
+        expect(existsSync(join(dir, ref))).toBe(true);
+      }
+      expect(readFileSync(join(skills, 'gstack/.source-path'), 'utf8').trim()).toBe(src);
+    }
+    const un = spawnSync('bash', [join(src, 'bin/gstack-uninstall'), '--force', '--keep-state'], { cwd: f.home, env: f.env, encoding: 'utf8', timeout: 30_000 });
+    expect(un.status, un.stderr).toBe(0);
+    expect(tree(agent)).toEqual(before);
+    expect(registryRows(f)).toEqual([]);
+  }, 120_000);
+});
+
 describe.skipIf(process.platform === 'win32')('Antigravity CLI shares ~/.gemini with Gemini CLI', () => {
   const geminiCliFiles = (home: string) => ({
     settings: readFileSync(join(home, '.gemini/settings.json'), 'utf8'),
