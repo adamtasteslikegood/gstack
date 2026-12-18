@@ -31,7 +31,13 @@ import { CODEX_SUBAGENT_DISPATCH } from '../hosts/codex';
 import { HOST_PATHS } from '../scripts/resolvers/types';
 import { RESOLVERS } from '../scripts/resolvers';
 import { expectAbsent, expectTokens } from './helpers/prompt-structure';
-import { runGeneration } from '../scripts/gen-skill-docs';
+import { applyHostRewrites, runGeneration } from '../scripts/gen-skill-docs';
+
+test('Pi rewrites skill invocations but not file paths, shell examples or native commands', () => {
+  const paths = 'review/sections/a.md /review/checklist.md ./review /review.md /reload /skill:gstack-review\n```bash\ncd /review\n```';
+  expect(applyHostRewrites('Run `/review` or /modernize.\n' + paths, pi))
+    .toBe('Run `/skill:gstack-review` or /skill:gstack-modernize.\n' + paths);
+});
 import { readSkillStartup } from './helpers/skill-startup';
 
 const ROOT = path.resolve(import.meta.dir, '..');

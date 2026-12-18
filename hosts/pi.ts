@@ -2,7 +2,7 @@ import { defineHost, GBRAIN_RESOLVERS, preambleToolGlossary } from './define-hos
 
 // Pi discovers ~/.pi/agent/skills recursively. Render outside .pi/skills to
 // avoid advertising the development checkout as a second project install.
-const PI_TOOLS = '**Pi tools:** Bash, Read, Edit and Write mean `bash`, `read`, `edit` and `write`. Use `bash` for Grep and Glob. For AskUserQuestion, ask in chat and wait. There is no built-in plan mode or Agent tool: do independent checks directly, and say when an independent reviewer is unavailable. For Skill, read the installed SKILL.md (continue with offset if truncated). Users invoke skills as `/skill:gstack-review`, not `/review`.';
+const PI_TOOLS = '**Pi tools:** Bash, Read, Edit and Write mean `bash`, `read`, `edit` and `write`. Use `bash` for Grep and Glob. For AskUserQuestion, ask in chat and wait. There is no built-in plan mode or Agent tool: never substitute inline checks for a required child audit. Shipping is unsupported on Pi. For Skill, read the installed SKILL.md (continue with offset if truncated). Users invoke skills as `/skill:gstack-review`.';
 
 export default defineHost({
   name: 'pi',
@@ -10,6 +10,7 @@ export default defineHost({
   globalRoot: '.pi/agent/skills/gstack',
   localSkillRoot: '.pi/skills/gstack',
   hostSubdir: '.pi-cli',
+  generation: { generateMetadata: false, skipSkills: ['ship'] },
   frontmatter: {
     mode: 'allowlist',
     keepFields: ['name', 'description'],

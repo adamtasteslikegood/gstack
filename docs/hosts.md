@@ -210,6 +210,8 @@ an open session. Type `/skill:gstack` for the router or `/skill:gstack-review`
 for a review. Setup uses the default Pi profile only, not a custom
 `PI_CODING_AGENT_DIR` or the shared `~/.agents/skills` directory. Pi asks
 questions in chat and has no built-in subagents or enforcement hooks.
+Setup omits `gstack-ship` on Pi: its documentation audit requires a separate
+agent. Run shipping on a host with subagents, such as Claude Code or Codex.
 
 Gemini CLI loads gstack skills itself when a task matches (`activate_skill`,
 after you approve); ask for `gstack-office-hours`, or list them with

@@ -4198,6 +4198,31 @@ create_agents_sidecar() {
 }
 
 # ─── Helper: staged activation of a host runtime root (G0a) ──────────────────
+# A generated router does not prove ownership of everything below it.
+# Compare against the staged layout without descending through user links.
+_pi_runtime_layout_owned() (
+  set -o pipefail
+  local root="$1" staged="$2" entry next previous current expected
+  [ -d "$root" ] || return 0
+  [ ! -L "$root" ] && [ ! -L "$root/.source-path" ] || return 1
+  previous="$(head -n 1 "$root/.source-path")" || return 1
+  current="$(head -n 1 "$staged/.source-path")" || return 1
+  [ -n "$previous" ] && [ -n "$current" ] || return 1
+  find "$root" -mindepth 1 -print0 | while IFS= read -r -d '' entry; do
+    next="$staged/${entry#"$root"/}"
+    if [ -L "$entry" ] && [ -L "$next" ]; then
+      # The checkout may have moved, including its .pi-cli render tree.
+      expected="$(readlink "$next")" || exit 1
+      if [ "$(readlink "$entry")" = "$previous/${expected#"$current"/}" ]; then continue; fi
+    elif [ ! -L "$entry" ] && [ ! -L "$next" ]; then
+      if [ -d "$entry" ] && [ -d "$next" ]; then continue; fi
+      if [ -f "$entry" ] && [ -f "$next" ]; then continue; fi
+    fi
+    echo "  error: refusing to replace unrecognized Pi runtime entry: $entry" >&2
+    exit 1
+  done
+)
+
 # _activate_runtime_root CREATE_FN SOURCE ROOT — build the runtime root beside
 # the live one ("$ROOT.gstack-new.<pid>") with errexit on, and swap it in only
 # when the build succeeded. A failed refresh leaves the previous runtime root,
@@ -4222,6 +4247,10 @@ _activate_runtime_root() {
     rm -rf "$new"
     echo "  error: could not build the new runtime root for $root (exit $rc); the previous one is unchanged" >&2
     return "$rc"
+  fi
+  if [ "$fn" = create_pi_runtime_root ] && ! _pi_runtime_layout_owned "$root" "$new"; then
+    rm -rf "$new"
+    return 1
   fi
   if ! _preserve_skill_copy_edits "$root"; then
     rm -rf "$new"
@@ -4876,7 +4905,7 @@ _create_prefixed_runtime_root() {
 link_prefixed_skill_dirs() {
   local gstack_dir="$1"
   local skills_dir="$2"
-  local host="$3" render_dir="$gstack_dir/$4/skills"
+  local host="$3" render_dir="$gstack_dir/$4/skills" dest previous
   local skill_dir skill_name target
   local linked=()
 
@@ -4895,8 +4924,13 @@ link_prefixed_skill_dirs() {
       [ "$skill_name" = "gstack" ] && continue
       target="$skills_dir/$skill_name"
       if [ -L "$target" ] && ! _gstack_generated_header "$target/SKILL.md"; then
-        echo "  left in place (link not gstack-managed): $target" >&2
-        continue
+        dest="$(_gstack_link_target_abs "$target" || true)"
+        previous="$(head -n 1 "$skills_dir/gstack/.source-path" 2>/dev/null || true)"
+        if [ -e "$target" ] || [[ "${dest%/}" != */"$4/skills/$skill_name" ]] ||
+           { ! _gstack_target_is_ours "$dest" "$gstack_dir" && [ "${dest%/}" != "$previous/$4/skills/$skill_name" ]; }; then
+          echo "  left in place (link not gstack-managed): $target" >&2
+          continue
+        fi
       fi
       case "${_DISABLED_SKILLS:- }" in *" ${skill_name#gstack-} "*) _remove_disabled_host_entry "$skills_dir/$skill_name"; continue ;; esac
       if [ -n "${GSTACK_ENABLED_SKILLS:-}" ] && ! gstack_skill_is_enabled "$skill_name"; then _prune_host_skill_entry "$skills_dir/$skill_name" "$gstack_dir" "$skill_dir/SKILL.md"; continue; fi
@@ -5434,6 +5468,7 @@ if [ "$INSTALL_PI" -eq 1 ]; then
     _setup_arm_begin pi global "$PI_SKILLS"
     mkdir -p "$PI_SKILLS"
     _prune_stale_generated "$SOURCE_GSTACK_DIR" "$SOURCE_GSTACK_DIR/.pi-cli/skills" "$PI_SKILLS"
+    _prune_host_skill_entry "$PI_SKILLS/gstack-ship" "$SOURCE_GSTACK_DIR" "$SOURCE_GSTACK_DIR/.pi-cli/skills/gstack-ship/SKILL.md"
     link_prefixed_skill_dirs "$SOURCE_GSTACK_DIR" "$PI_SKILLS" pi .pi-cli
     _activate_runtime_root create_pi_runtime_root "$SOURCE_GSTACK_DIR" "$PI_GSTACK"
     _setup_arm_publish pi global - "$PI_SKILLS" "$PI_GSTACK" -
